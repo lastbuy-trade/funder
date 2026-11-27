@@ -49,7 +49,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn init_logger(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut logger = env_logger::Builder::new();
     logger.parse_filters(&config.log);
-    if config.log_format == "json" {
+    if config.log_format == funder::config::LogFormat::Json {
         logger.format(|buf, record| { use std::io::Write; writeln!(buf, "{}", serde_json::json!({"level":record.level().to_string(),"message":record.args().to_string()})) });
     }
     logger.try_init()?;
