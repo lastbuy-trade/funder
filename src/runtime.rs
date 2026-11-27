@@ -18,6 +18,7 @@ use solana_rpc_client::{
     api::config::{CommitmentConfig, RpcAccountInfoConfig, RpcSimulateTransactionConfig},
     nonblocking::rpc_client::RpcClient,
 };
+use solana_rpc_client_types::config::UiAccountEncoding;
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
 use std::{
@@ -641,12 +642,18 @@ pub async fn run(config: Config) -> Result<(), RuntimeError> {
         force_live_generation.clone(),
     ));
     let mut retransmitted = HashMap::<String, usize>::new();
-    if let Err(error) = recover_all(&config, &rpc, &mut ledger, &payer, &mut retransmitted).await {
-        monitor.abort();
-        let _ = monitor.await;
-        return Err(error);
-    }
-    if ledger.replay.successful_funding_spent_lamports() >= config.funding_budget_lamports {
+    let recovered_funds =
+        match recover_all(&config, &rpc, &mut ledger, &payer, &mut retransmitted).await {
+            Ok(signatures) => signatures,
+            Err(error) => {
+                monitor.abort();
+                let _ = monitor.await;
+                return Err(error);
+            }
+        };
+    let cannot_fund =
+        check_budget_after_funding(&config, &rpc, &ledger, recovered_funds.as_deref()).await;
+    if cannot_fund {
         log_budget_stop(&ledger, &config);
         monitor.abort();
         let _ = monitor.await;
@@ -724,15 +731,17 @@ impl RuntimeContext<'_> {
                             Err(_) => { state.identity_verified = false; log::warn!("RPC genesis verification unavailable; deferring recovery and funding"); continue; }
                         }
                     }
-                    if let Err(error) = recover_all(&config, &rpc, &mut state.ledger, &payer, &mut state.retransmitted).await {
-                        break Err(error);
-                    }
+                    let recovered_funds = match recover_all(&config, &rpc, &mut state.ledger, &payer, &mut state.retransmitted).await {
+                        Ok(signatures) => signatures,
+                        Err(error) => break Err(error),
+                    };
+                    let cannot_fund = check_budget_after_funding(config, &rpc, &state.ledger, recovered_funds.as_deref()).await;
                     let unresolved_funds_after = state.ledger.replay.unresolved_attempts()
                         .filter(|attempt| attempt.operation == Operation::Fund).count();
                     if unresolved_funds_before > 0 && unresolved_funds_after == 0 {
                         reconcile_needed.store(true, Ordering::Release);
                     }
-                    if state.ledger.replay.successful_funding_spent_lamports() >= config.funding_budget_lamports {
+                    if cannot_fund {
                         log_budget_stop(&state.ledger, config);
                         break Ok(());
                     }
@@ -892,11 +901,108 @@ async fn fund_candidate(
         }
         log::warn!("curve={key} funding deferred");
     }
-    if ledger.replay.successful_funding_spent_lamports() >= config.funding_budget_lamports {
+    let newly_funded_signature = if ledger.replay.successful_funding_spent_lamports() > spent {
+        ledger
+            .replay
+            .funded
+            .get(&key_string)
+            .map(|record| record.signature.as_str())
+    } else {
+        None
+    };
+    if check_budget_after_funding(config, rpc, ledger, newly_funded_signature).await {
         return Err(RuntimeError::BudgetExhausted);
     }
     attempted_recent.insert(key_string, Instant::now());
     Ok(())
+}
+
+/// After new successful spend, estimate whether an equivalent funding transaction still fits.
+/// An unavailable quote is inconclusive and leaves the ordinary preflight guard in control.
+async fn check_budget_after_funding(
+    config: &Config,
+    rpc: &RpcClient,
+    ledger: &Ledger,
+    signature: Option<&str>,
+) -> bool {
+    let spent = ledger.replay.successful_funding_spent_lamports();
+    if spent >= config.funding_budget_lamports {
+        return true;
+    }
+    let Some(signature) = signature else {
+        return false;
+    };
+    let Some(attempt) = ledger.replay.attempts.get(signature) else {
+        return false;
+    };
+    let Some(funded) = ledger
+        .replay
+        .funded
+        .get(&attempt.curve)
+        .filter(|item| item.signature == signature)
+    else {
+        return false;
+    };
+    let Ok(tx): Result<VersionedTransaction, _> = wincode::deserialize_exact(&attempt.signed_bytes)
+    else {
+        return false;
+    };
+    let quote = tokio::time::timeout(config.confirmation_timeout(), async {
+        let response = rpc
+            .get_ui_account_with_config(
+                &lastbuy_sdk::pda::derive_global_config().0,
+                RpcAccountInfoConfig {
+                    commitment: Some(CommitmentConfig::confirmed()),
+                    encoding: Some(UiAccountEncoding::Base64),
+                    min_context_slot: Some(funded.slot),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if response.context.slot < funded.slot {
+            return Err(RuntimeError::InvalidData);
+        }
+        let account = response
+            .value
+            .and_then(|account| account.to_account())
+            .ok_or(RuntimeError::InvalidData)?;
+        let global = decode_global_config(&account.owner, &account.data)?;
+        if global.admin.is_fund_migration_disabled
+            || global.raydium.raydium_cpmm_migration_coverage_sol == 0
+        {
+            return Err(RuntimeError::InvalidData);
+        }
+        let (blockhash, _) = rpc
+            .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
+            .await?;
+        let VersionedMessage::V1(mut message) = tx.message else {
+            return Err(RuntimeError::InvalidData);
+        };
+        let policy = ResourcePolicy {
+            compute_unit_limit: config.compute_unit_limit,
+            loaded_accounts_data_size_limit: config.loaded_accounts_data_size_limit,
+            priority_fee_lamports: config.priority_fee_lamports,
+            max_priority_fee_lamports: config.max_priority_fee_lamports,
+        };
+        message.lifetime_specifier = blockhash;
+        message.config = solana_message::v1::TransactionConfig::empty()
+            .with_compute_unit_limit(policy.compute_unit_limit)
+            .with_loaded_accounts_data_size_limit(policy.loaded_accounts_data_size_limit)
+            .with_priority_fee(policy.priority_fee_lamports);
+        let fee = rpc.get_fee_for_message(&message).await?;
+        if fee < config.priority_fee_lamports || fee > config.max_total_fee_lamports {
+            return Err(RuntimeError::InvalidData);
+        }
+        Ok::<_, RuntimeError>((global, fee))
+    })
+    .await;
+    let Ok(Ok((global, fee))) = quote else {
+        return false;
+    };
+    let coverage = global.raydium.raydium_cpmm_migration_coverage_sol;
+    coverage
+        .checked_add(fee)
+        .is_none_or(|cost| cost > config.funding_budget_lamports - spent)
 }
 
 async fn recover_all(
@@ -905,12 +1011,13 @@ async fn recover_all(
     ledger: &mut Ledger,
     payer: &Keypair,
     retransmitted: &mut HashMap<String, usize>,
-) -> Result<(), RuntimeError> {
+) -> Result<Option<String>, RuntimeError> {
     let signatures: Vec<String> = ledger
         .replay
         .unresolved_attempts()
         .map(|attempt| attempt.signature.clone())
         .collect();
+    let recovery_candidates = signatures.clone();
     for signature in signatures {
         let can_retry = match submission::recover_attempt(
             rpc,
@@ -1023,7 +1130,29 @@ async fn recover_all(
             }
         }
     }
-    Ok(())
+    Ok(recovery_candidates
+        .into_iter()
+        .filter(|signature| {
+            ledger
+                .replay
+                .attempts
+                .get(signature)
+                .is_some_and(|attempt| {
+                    attempt.operation == Operation::Fund
+                        && ledger
+                            .replay
+                            .funded
+                            .get(&attempt.curve)
+                            .is_some_and(|funded| funded.signature == *signature)
+                })
+        })
+        .max_by_key(|signature| {
+            ledger
+                .replay
+                .settlements
+                .get(signature)
+                .map_or(0, |settlement| settlement.slot)
+        }))
 }
 
 fn funding_retransmission_allowed(config: &Config, ledger: &Ledger) -> bool {
@@ -1488,7 +1617,7 @@ pub async fn claim_rewards(config: Config) -> Result<ClaimSummary, RuntimeError>
         .map(|(_, curve)| curve.clone())
         .collect();
     let mut retransmitted = HashMap::new();
-    recover_all(&config, &rpc, &mut ledger, &payer, &mut retransmitted).await?;
+    let _ = recover_all(&config, &rpc, &mut ledger, &payer, &mut retransmitted).await?;
     let funded: Vec<_> = ledger.replay.funded_items().cloned().collect();
     let mut summary = ClaimSummary::default();
     for (signature, curve) in &initial_claim_attempts {
