@@ -1,7 +1,13 @@
 //! Funder discovery and operation orchestration.
-use crate::{config::Config, ledger::Ledger};
+use crate::{config::Config, ledger::Ledger, monitor::ConnectionState};
+use borsh::BorshDeserialize;
+use solana_commitment_config::CommitmentConfig as RpcCommitment;
 use solana_keypair::{EncodableKey, Keypair};
-use solana_rpc_client::{api::config::CommitmentConfig, nonblocking::rpc_client::RpcClient};
+use solana_message::VersionedMessage;
+use solana_rpc_client::{
+    api::config::{CommitmentConfig, RpcAccountInfoConfig, RpcSimulateTransactionConfig},
+    nonblocking::rpc_client::RpcClient,
+};
 use solana_signer::Signer;
 use std::{
     str::FromStr,
@@ -11,6 +17,507 @@ use std::{
     },
 };
 use thiserror::Error;
+
+const MIN_SCAN_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+const MIN_RECOVERY_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+const MAX_BACKOFF_SHIFT: u32 = 16;
+const CLAIM_CONFIRMATION_POLL_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReconnectFence {
+    generation: u64,
+    slot: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingRebase {
+    generation: u64,
+    floor: u64,
+    fence_slot: u64,
+}
+
+type ScanTask = tokio::task::JoinHandle<Result<ScanSuccess, ScanFailure>>;
+
+struct ScanSuccess {
+    snapshot: crate::reconcile::Snapshot<lastbuy_sdk::bonding_curve::CurveState>,
+    rebase: Option<PendingRebase>,
+    generation: u64,
+}
+
+struct ScanFailure {
+    error: crate::reconcile::ScanError,
+    requested_floor: u64,
+    rebase: Option<PendingRebase>,
+    generation: u64,
+}
+
+enum LoopAction {
+    Continue,
+    Proceed,
+}
+
+struct RuntimeContext<'a> {
+    config: &'a Config,
+    payer: &'a Keypair,
+    rpc: Arc<RpcClient>,
+    ledger_genesis: String,
+    events: tokio::sync::mpsc::Receiver<crate::monitor::MonitorEvent>,
+    connection: tokio::sync::watch::Receiver<ConnectionState>,
+    reconcile_needed: Arc<AtomicBool>,
+    replay_cursor: Arc<std::sync::Mutex<Option<u64>>>,
+    force_live_generation: Arc<std::sync::atomic::AtomicU64>,
+    state: RuntimeState,
+    monitor: tokio::task::JoinHandle<()>,
+}
+
+struct RuntimeState {
+    ledger: Ledger,
+    retransmitted: std::collections::HashMap<String, usize>,
+    attempted_recent: std::collections::HashMap<String, tokio::time::Instant>,
+    scan_interval: tokio::time::Interval,
+    recovery_interval: tokio::time::Interval,
+    scan_failures: u32,
+    scan_not_before: tokio::time::Instant,
+    last_slot: u64,
+    active_generation: u64,
+    live_slot: Option<u64>,
+    pre_reconnect_fence: Option<ReconnectFence>,
+    fence_generation: u64,
+    identity_verified: bool,
+    stale_floor: Option<u64>,
+    pending_rebase: Option<PendingRebase>,
+    scan_task: Option<ScanTask>,
+}
+
+impl RuntimeState {
+    fn observe_generation(&mut self, generation: u64) {
+        if needs_rebase_fence(generation, self.fence_generation, self.last_slot) {
+            self.pre_reconnect_fence = Some(ReconnectFence {
+                generation,
+                slot: self.last_slot,
+            });
+        }
+        self.active_generation = generation;
+        self.live_slot = None;
+        self.pending_rebase = None;
+    }
+
+    fn record_slot(&mut self, generation: u64, slot: u64) {
+        if slot > self.last_slot {
+            self.last_slot = slot;
+            self.fence_generation = generation;
+        }
+    }
+
+    fn schedule_retry(&mut self, config: &Config) {
+        self.scan_failures = self.scan_failures.saturating_add(1);
+        self.scan_not_before = retry_not_before(config, self.scan_failures);
+    }
+
+    fn accept_scan(
+        &mut self,
+        snapshot_slot: u64,
+        rebase: Option<PendingRebase>,
+        generation: u64,
+        current_generation: u64,
+    ) -> Option<bool> {
+        if !self.identity_verified
+            || generation != current_generation
+            || generation != self.active_generation
+        {
+            return None;
+        }
+        if let Some(rebase) = rebase {
+            if rebase.generation != current_generation
+                || self.live_slot.is_none_or(|slot| slot >= rebase.fence_slot)
+            {
+                return None;
+            }
+        }
+        self.stale_floor = None;
+        self.pending_rebase = None;
+        self.scan_failures = 0;
+        self.scan_not_before = tokio::time::Instant::now();
+        if rebase.is_some() {
+            self.last_slot = snapshot_slot.max(self.live_slot.unwrap_or(0));
+            self.fence_generation = self.active_generation;
+            self.pre_reconnect_fence = None;
+            self.live_slot = None;
+            self.attempted_recent.clear();
+        } else if snapshot_slot > self.last_slot {
+            self.last_slot = snapshot_slot;
+            self.fence_generation = self.active_generation;
+        }
+        Some(rebase.is_some())
+    }
+
+    fn start_scan(
+        &mut self,
+        rpc: &Arc<RpcClient>,
+        connection: ConnectionState,
+        force_live_generation: &Arc<std::sync::atomic::AtomicU64>,
+        timeout: std::time::Duration,
+    ) {
+        let min_slot = self.stale_floor.unwrap_or(self.last_slot);
+        let generation = self.active_generation;
+        let candidate_rebase = self.pending_rebase.filter(|candidate| {
+            candidate.generation == generation
+                && self.pre_reconnect_fence
+                    == Some(ReconnectFence {
+                        generation: candidate.generation,
+                        slot: candidate.fence_slot,
+                    })
+                && self.fence_generation < candidate.generation
+                && self
+                    .live_slot
+                    .is_some_and(|slot| slot < candidate.fence_slot)
+        });
+        let scan_floor = candidate_rebase.map_or(min_slot, |candidate| candidate.floor);
+        self.scan_task = Some(spawn_scan(
+            rpc.clone(),
+            scan_floor,
+            min_slot,
+            candidate_rebase,
+            generation,
+            self.live_slot,
+            self.pre_reconnect_fence,
+            self.fence_generation,
+            connection,
+            force_live_generation.clone(),
+            timeout,
+        ));
+    }
+
+    async fn transition_generation(
+        &mut self,
+        generation: u64,
+        rpc: &RpcClient,
+        ledger_genesis: &str,
+        config: &Config,
+        reconcile_needed: &AtomicBool,
+    ) -> Result<(), RuntimeError> {
+        if generation == self.active_generation {
+            return Ok(());
+        }
+        self.observe_generation(generation);
+        match verify_genesis(rpc, ledger_genesis, config.confirmation_timeout()).await {
+            Ok(()) => self.identity_verified = true,
+            Err(RuntimeError::GenesisMismatch) => return Err(RuntimeError::GenesisMismatch),
+            Err(_) => {
+                self.identity_verified = false;
+                reconcile_needed.store(true, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_monitor_event(
+        &mut self,
+        event: crate::monitor::MonitorEvent,
+        config: &Config,
+        rpc: &RpcClient,
+        payer: &Keypair,
+        ledger_genesis: &str,
+        connection: &tokio::sync::watch::Receiver<ConnectionState>,
+        reconcile_needed: &AtomicBool,
+    ) -> Result<LoopAction, RuntimeError> {
+        match event {
+            crate::monitor::MonitorEvent::Slot {
+                generation,
+                live,
+                slot,
+            } => {
+                let current_generation = connection.borrow().generation;
+                if current_generation > self.active_generation {
+                    self.transition_generation(
+                        current_generation,
+                        rpc,
+                        ledger_genesis,
+                        config,
+                        reconcile_needed,
+                    )
+                    .await?;
+                }
+                if generation == current_generation {
+                    if live {
+                        self.live_slot = Some(self.live_slot.unwrap_or(0).max(slot));
+                    }
+                    self.record_slot(generation, slot);
+                }
+                Ok(LoopAction::Proceed)
+            }
+            crate::monitor::MonitorEvent::Account { generation, update } => {
+                let current_generation = connection.borrow().generation;
+                if current_generation > self.active_generation {
+                    self.transition_generation(
+                        current_generation,
+                        rpc,
+                        ledger_genesis,
+                        config,
+                        reconcile_needed,
+                    )
+                    .await?;
+                }
+                if generation != current_generation
+                    || !self.identity_verified
+                    || self.pending_rebase.is_some()
+                {
+                    return Ok(LoopAction::Continue);
+                }
+                self.record_slot(generation, update.slot);
+                handle_account_update(
+                    config,
+                    rpc,
+                    payer,
+                    &mut self.ledger,
+                    update,
+                    self.last_slot,
+                    &mut self.attempted_recent,
+                )
+                .await?;
+                Ok(LoopAction::Proceed)
+            }
+        }
+    }
+
+    async fn handle_scan_success(
+        &mut self,
+        success: ScanSuccess,
+        config: &Config,
+        rpc: &RpcClient,
+        payer: &Keypair,
+        connection: &tokio::sync::watch::Receiver<ConnectionState>,
+        events: &mut tokio::sync::mpsc::Receiver<crate::monitor::MonitorEvent>,
+        reconcile_needed: &AtomicBool,
+        replay_cursor: &std::sync::Mutex<Option<u64>>,
+    ) -> Result<LoopAction, RuntimeError> {
+        let ScanSuccess {
+            snapshot,
+            rebase,
+            generation,
+        } = success;
+        let Some(rebased) = self.accept_scan(
+            snapshot.slot,
+            rebase,
+            generation,
+            connection.borrow().generation,
+        ) else {
+            reconcile_needed.store(true, Ordering::Release);
+            return Ok(LoopAction::Continue);
+        };
+        if rebased {
+            if let Ok(mut cursor) = replay_cursor.lock() {
+                *cursor = Some(self.last_slot);
+            }
+            log::info!(
+                "reconciliation recovered after same-genesis context rebase; confirmed_snapshot_slot={} fence_slot={}",
+                snapshot.slot,
+                self.last_slot
+            );
+        }
+
+        // Preserve queued observations and advance the freshness fence before acting on the snapshot.
+        let queued = events.len();
+        let mut queued_accounts = Vec::new();
+        let current_generation = connection.borrow().generation;
+        if current_generation != self.active_generation {
+            reconcile_needed.store(true, Ordering::Release);
+            return Ok(LoopAction::Continue);
+        }
+        for _ in 0..queued {
+            let Ok(event) = events.try_recv() else { break };
+            match event {
+                crate::monitor::MonitorEvent::Slot {
+                    generation,
+                    live,
+                    slot,
+                } if generation == current_generation => {
+                    if live {
+                        self.live_slot = Some(self.live_slot.unwrap_or(0).max(slot));
+                    }
+                    self.last_slot = self.last_slot.max(slot);
+                }
+                crate::monitor::MonitorEvent::Account { generation, update }
+                    if generation == current_generation =>
+                {
+                    if update.slot > self.last_slot {
+                        self.last_slot = update.slot;
+                        self.fence_generation = generation;
+                    }
+                    queued_accounts.push(update);
+                }
+                _ => {}
+            }
+        }
+        for update in queued_accounts {
+            handle_account_update(
+                config,
+                rpc,
+                payer,
+                &mut self.ledger,
+                update,
+                self.last_slot,
+                &mut self.attempted_recent,
+            )
+            .await?;
+        }
+        for (curve, curve_state) in snapshot.accounts {
+            fund_candidate(
+                config,
+                rpc,
+                payer,
+                &mut self.ledger,
+                curve,
+                curve_state,
+                self.last_slot,
+                &mut self.attempted_recent,
+            )
+            .await?;
+        }
+        Ok(LoopAction::Proceed)
+    }
+
+    fn handle_scan_failure(
+        &mut self,
+        failure: ScanFailure,
+        current_generation: u64,
+        reconcile_needed: &AtomicBool,
+        config: &Config,
+    ) -> LoopAction {
+        if failure.generation != current_generation || failure.generation != self.active_generation
+        {
+            reconcile_needed.store(true, Ordering::Release);
+            return LoopAction::Continue;
+        }
+        if failure.error.class() == crate::reconcile::FailureClass::StaleContext {
+            self.stale_floor.get_or_insert(failure.requested_floor);
+            self.pending_rebase = failure.rebase;
+        }
+        self.schedule_retry(config);
+        if failure.error.class() != crate::reconcile::FailureClass::StaleContext {
+            log::warn!("reconciliation failed; class={:?}", failure.error.class());
+        }
+        reconcile_needed.store(true, Ordering::Release);
+        LoopAction::Proceed
+    }
+}
+
+fn retry_not_before(config: &Config, failures: u32) -> tokio::time::Instant {
+    let multiplier = 1u32
+        .checked_shl(failures.min(MAX_BACKOFF_SHIFT))
+        .unwrap_or(u32::MAX);
+    tokio::time::Instant::now()
+        + config
+            .retry_initial_backoff()
+            .saturating_mul(multiplier)
+            .min(config.retry_max_backoff())
+}
+
+fn needs_rebase_fence(generation: u64, fence_generation: u64, last_slot: u64) -> bool {
+    generation > 1 && fence_generation < generation && last_slot > 0
+}
+
+fn spawn_scan(
+    rpc: Arc<RpcClient>,
+    scan_floor: u64,
+    min_slot: u64,
+    candidate_rebase: Option<PendingRebase>,
+    generation: u64,
+    confirmed_live_slot: Option<u64>,
+    reconnect_fence: Option<ReconnectFence>,
+    old_fence_generation: u64,
+    connection_state: ConnectionState,
+    force_live_generation: Arc<std::sync::atomic::AtomicU64>,
+    timeout: std::time::Duration,
+) -> ScanTask {
+    tokio::spawn(async move {
+        match crate::reconcile::scan(&rpc, Some(scan_floor), timeout).await {
+            Ok(snapshot) => Ok(ScanSuccess {
+                snapshot,
+                rebase: candidate_rebase,
+                generation,
+            }),
+            Err(error) if error.class() == crate::reconcile::FailureClass::StaleContext => {
+                match tokio::time::timeout(
+                    timeout,
+                    rpc.get_slot_with_commitment(CommitmentConfig::confirmed()),
+                )
+                .await
+                {
+                    Ok(Ok(confirmed_slot)) if confirmed_slot < scan_floor => {
+                        if let Some(fence) = reconnect_fence.filter(|fence| {
+                            fence.generation == generation
+                                && old_fence_generation < fence.generation
+                                && confirmed_live_slot.is_some_and(|slot| slot < fence.slot)
+                        }) {
+                            let stream_slot = confirmed_live_slot.unwrap_or(0);
+                            if fence.generation != generation {
+                                return Err(ScanFailure {
+                                    error,
+                                    requested_floor: min_slot,
+                                    rebase: None,
+                                    generation,
+                                });
+                            }
+                            log::warn!(
+                                "stale reconciliation context; requested_min_slot={min_slot} rpc_confirmed_slot={confirmed_slot}; scheduling same-chain live stream rebase from slot={stream_slot}"
+                            );
+                            return Err(ScanFailure {
+                                error,
+                                requested_floor: min_slot,
+                                rebase: Some(PendingRebase {
+                                    generation,
+                                    floor: confirmed_slot,
+                                    fence_slot: fence.slot,
+                                }),
+                                generation,
+                            });
+                        }
+                        if connection_state.is_connected()
+                            && connection_state.generation == generation
+                            && !connection_state.is_live()
+                            && reconnect_fence.is_some_and(|fence| {
+                                fence.generation == generation && old_fence_generation < generation
+                            })
+                        {
+                            force_live_generation.store(generation, Ordering::Release);
+                            log::warn!(
+                                "stale reconciliation context; requested_min_slot={min_slot} rpc_confirmed_slot={confirmed_slot}; requesting live Yellowstone progress before rebase"
+                            );
+                            return Err(ScanFailure {
+                                error,
+                                requested_floor: min_slot,
+                                rebase: None,
+                                generation,
+                            });
+                        }
+                        log::warn!(
+                            "stale reconciliation context; requested_min_slot={scan_floor} rpc_confirmed_slot={confirmed_slot}; preserving fence until live stream progress"
+                        );
+                    }
+                    Ok(Ok(confirmed_slot)) => log::warn!(
+                        "stale reconciliation context; requested_min_slot={scan_floor} rpc_confirmed_slot={confirmed_slot}; preserving fence"
+                    ),
+                    _ => log::warn!(
+                        "stale reconciliation context; requested_min_slot={scan_floor} rpc_confirmed_slot=unavailable; preserving fence"
+                    ),
+                }
+                Err(ScanFailure {
+                    error,
+                    requested_floor: scan_floor,
+                    rebase: None,
+                    generation,
+                })
+            }
+            Err(error) => Err(ScanFailure {
+                error,
+                requested_floor: scan_floor,
+                rebase: None,
+                generation,
+            }),
+        }
+    })
+}
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -54,7 +561,11 @@ async fn open_ledger(
     Ok((rpc, genesis.to_string(), ledger))
 }
 
-async fn verify_genesis(rpc: &RpcClient, expected: &str, timeout: std::time::Duration) -> Result<(), RuntimeError> {
+async fn verify_genesis(
+    rpc: &RpcClient,
+    expected: &str,
+    timeout: std::time::Duration,
+) -> Result<(), RuntimeError> {
     let actual = tokio::time::timeout(timeout, rpc.get_genesis_hash())
         .await
         .map_err(|_| RuntimeError::Timeout)??;
@@ -74,8 +585,8 @@ pub async fn run(config: Config) -> Result<(), RuntimeError> {
     if unresolved > 0 {
         log::info!("recovering {unresolved} unresolved ledger attempt(s) before funding");
     }
-    let (tx, mut events) = tokio::sync::mpsc::channel(config.monitor_queue_capacity.max(1));
-    let (connected, mut connection) = tokio::sync::watch::channel((0u64, false, false));
+    let (tx, events) = tokio::sync::mpsc::channel(config.monitor_queue_capacity.max(1));
+    let (connected, connection) = tokio::sync::watch::channel(ConnectionState::default());
     let reconcile_needed = Arc::new(AtomicBool::new(true));
     let replay_cursor = Arc::new(std::sync::Mutex::new(None));
     let force_live_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -100,275 +611,157 @@ pub async fn run(config: Config) -> Result<(), RuntimeError> {
         let _ = monitor.await;
         return Err(error);
     }
-    let scan_period = config.scan_interval().max(std::time::Duration::from_secs(1));
-    let recovery_period = config.attempt_backoff().max(std::time::Duration::from_secs(1));
-    let mut scan_interval = tokio::time::interval_at(tokio::time::Instant::now() + scan_period, scan_period);
+    let scan_period = config.scan_interval().max(MIN_SCAN_PERIOD);
+    let recovery_period = config.attempt_backoff().max(MIN_RECOVERY_PERIOD);
+    let mut scan_interval =
+        tokio::time::interval_at(tokio::time::Instant::now() + scan_period, scan_period);
     scan_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut recovery_interval = tokio::time::interval_at(tokio::time::Instant::now() + recovery_period, recovery_period);
+    let mut recovery_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + recovery_period,
+        recovery_period,
+    );
     recovery_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut attempted_recent = std::collections::HashMap::<String, tokio::time::Instant>::new();
-    let mut scan_failures = 0u32;
-    let mut scan_not_before = tokio::time::Instant::now();
-    let mut last_slot = 0;
-    let mut active_generation = 0u64;
-    let mut live_slot = None;
-    let mut pre_reconnect_fence: Option<(u64, u64)> = None;
-    let mut fence_generation = 0u64;
-    let mut identity_verified = true;
-    let mut stale_floor = None;
-    let mut pending_rebase: Option<(u64, u64, u64)> = None;
-    type ScanTask = tokio::task::JoinHandle<Result<(crate::reconcile::Snapshot<lastbuy_sdk::bonding_curve::CurveState>, Option<(u64, u64, u64)>, u64), (crate::reconcile::ScanError, u64, Option<(u64, u64, u64)>, u64)>>;
-    let mut scan_task: Option<ScanTask> = None;
-    let outcome = 'runtime: loop {
-        tokio::select! {
-            signal = tokio::signal::ctrl_c() => { break if signal.is_ok() { Ok(()) } else { Err(RuntimeError::InvalidData) }; }
-            _ = scan_interval.tick() => { reconcile_needed.store(true, Ordering::Release); }
-            _ = tokio::time::sleep_until(scan_not_before), if scan_task.is_none() && reconcile_needed.load(Ordering::Acquire) => {}
-            _ = recovery_interval.tick() => {
-                if ledger.replay.unresolved_attempts().next().is_some() {
-                    match verify_genesis(&rpc, &ledger_genesis, config.confirmation_timeout()).await {
-                        Ok(()) => identity_verified = true,
-                        Err(RuntimeError::GenesisMismatch) => break Err(RuntimeError::GenesisMismatch),
-                        Err(_) => { identity_verified = false; log::warn!("RPC genesis verification unavailable; deferring recovery and funding"); continue; }
-                    }
-                }
-                if let Err(error) = recover_all(&config, &rpc, &mut ledger, &payer, &mut retransmitted).await {
-                    break Err(error);
-                }
-            }
-            changed = connection.changed() => {
-                if changed.is_err() { break Err(RuntimeError::InvalidData); }
-                let (generation, is_connected, _) = *connection.borrow_and_update();
-                if generation != active_generation {
-                    if generation > 1 && fence_generation < generation && last_slot > 0 {
-                        pre_reconnect_fence = Some((generation, last_slot));
-                    }
-                    active_generation = generation;
-                    live_slot = None;
-                    pending_rebase = None;
-                    match verify_genesis(&rpc, &ledger_genesis, config.confirmation_timeout()).await {
-                        Ok(()) => identity_verified = true,
-                        Err(RuntimeError::GenesisMismatch) => break Err(RuntimeError::GenesisMismatch),
-                        Err(_) => { identity_verified = false; reconcile_needed.store(true, Ordering::Release); }
-                    }
-                }
-                if !is_connected { reconcile_needed.store(true, Ordering::Release); }
-            }
-            event = events.recv() => match event {
-                Some(crate::monitor::MonitorEvent::Slot { generation, live, slot }) => {
-                    let (current_generation, _, _) = *connection.borrow();
-                    if current_generation > active_generation {
-                        if current_generation > 1 && fence_generation < current_generation && last_slot > 0 {
-                            pre_reconnect_fence = Some((current_generation, last_slot));
-                        }
-                        active_generation = current_generation;
-                        live_slot = None;
-                        pending_rebase = None;
-                        match verify_genesis(&rpc, &ledger_genesis, config.confirmation_timeout()).await {
-                            Ok(()) => identity_verified = true,
-                            Err(RuntimeError::GenesisMismatch) => break 'runtime Err(RuntimeError::GenesisMismatch),
-                            Err(_) => { identity_verified = false; reconcile_needed.store(true, Ordering::Release); }
-                        }
-                    }
-                    if generation == current_generation {
-                        if live { live_slot = Some(live_slot.unwrap_or(0).max(slot)); }
-                        if slot > last_slot { last_slot = slot; fence_generation = generation; }
-                    }
-                }
-                Some(crate::monitor::MonitorEvent::Account { generation, update }) => {
-                    let (current_generation, _, _) = *connection.borrow();
-                    if current_generation > active_generation {
-                        if current_generation > 1 && fence_generation < current_generation && last_slot > 0 {
-                            pre_reconnect_fence = Some((current_generation, last_slot));
-                        }
-                        active_generation = current_generation;
-                        live_slot = None;
-                        pending_rebase = None;
-                        match verify_genesis(&rpc, &ledger_genesis, config.confirmation_timeout()).await {
-                            Ok(()) => identity_verified = true,
-                            Err(RuntimeError::GenesisMismatch) => break 'runtime Err(RuntimeError::GenesisMismatch),
-                            Err(_) => { identity_verified = false; reconcile_needed.store(true, Ordering::Release); }
-                        }
-                    }
-                    if generation != current_generation { continue; }
-                    if !identity_verified { continue; }
-                    if pending_rebase.is_some() { continue; }
-                    if update.slot > last_slot { last_slot = update.slot; fence_generation = generation; }
-                    if let Err(error) = handle_account_update(&config, &rpc, &payer, &mut ledger, update, last_slot, &mut attempted_recent).await {
-                        break 'runtime Err(error);
-                    }
-                }
-                None => break Err(RuntimeError::InvalidData),
-            },
-            result = async { match &mut scan_task { Some(task) => Some(task.await), None => std::future::pending().await } } => {
-                scan_task = None;
-                match result {
-                    Some(Ok(Ok((snapshot, rebase, scan_generation)))) => {
-                        if !identity_verified {
-                            reconcile_needed.store(true, Ordering::Release);
-                            continue;
-                        }
-                        if scan_generation != connection.borrow().0 || scan_generation != active_generation {
-                            reconcile_needed.store(true, Ordering::Release);
-                            continue;
-                        }
-                        if let Some((generation, _, fence)) = rebase {
-                            if generation != connection.borrow().0 || live_slot.is_none_or(|slot| slot >= fence) {
-                                reconcile_needed.store(true, Ordering::Release);
-                                continue;
-                            }
-                        }
-                        stale_floor = None;
-                        pending_rebase = None;
-                        scan_failures = 0;
-                        scan_not_before = tokio::time::Instant::now();
-                        if rebase.is_some() {
-                            last_slot = snapshot.slot.max(live_slot.unwrap_or(0));
-                            fence_generation = active_generation;
-                            pre_reconnect_fence = None;
-                            live_slot = None;
-                            attempted_recent.clear();
-                            if let Ok(mut cursor) = replay_cursor.lock() {
-                                *cursor = Some(last_slot);
-                            }
-                            log::info!("reconciliation recovered after same-genesis context rebase; confirmed_snapshot_slot={} fence_slot={last_slot}", snapshot.slot);
-                        } else if snapshot.slot > last_slot {
-                            last_slot = snapshot.slot;
-                            fence_generation = active_generation;
-                        }
-                        // Preserve queued observations and advance the freshness fence before
-                        // acting on the snapshot. The stream remains live during the GPA RPC.
-                        let queued = events.len();
-                        let mut queued_accounts = Vec::new();
-                        let (current_generation, _, _) = *connection.borrow();
-                        if current_generation != active_generation {
-                            reconcile_needed.store(true, Ordering::Release);
-                            continue;
-                        }
-                        for _ in 0..queued {
-                            let Ok(event) = events.try_recv() else { break };
-                            match event {
-                                crate::monitor::MonitorEvent::Slot { generation, live, slot } if generation == current_generation => {
-                                    if live { live_slot = Some(live_slot.unwrap_or(0).max(slot)); }
-                                    last_slot = last_slot.max(slot);
-                                }
-                                crate::monitor::MonitorEvent::Account { generation, update } if generation == current_generation => {
-                                    if update.slot > last_slot { last_slot = update.slot; fence_generation = generation; }
-                                    queued_accounts.push(update);
-                                }
-                                _ => {}
-                            }
-                        }
-                        for update in queued_accounts {
-                            if let Err(error) = handle_account_update(&config, &rpc, &payer, &mut ledger, update, last_slot, &mut attempted_recent).await {
-                                break 'runtime Err(error);
-                            }
-                        }
-                        for (curve, state) in snapshot.accounts {
-                            if let Err(error) = fund_candidate(&config, &rpc, &payer, &mut ledger, curve, state, last_slot, &mut attempted_recent).await {
-                                break 'runtime Err(error);
-                            }
-                        }
-                    }
-                    Some(Ok(Err((error, requested_floor, rebase, scan_generation)))) => {
-                        if scan_generation != connection.borrow().0 || scan_generation != active_generation {
-                            reconcile_needed.store(true, Ordering::Release);
-                            continue;
-                        }
-                        if error.class() == crate::reconcile::FailureClass::StaleContext {
-                            stale_floor.get_or_insert(requested_floor);
-                            pending_rebase = rebase;
-                        }
-                        scan_failures = scan_failures.saturating_add(1);
-                        let multiplier = 1u32.checked_shl(scan_failures.min(16)).unwrap_or(u32::MAX);
-                        scan_not_before = tokio::time::Instant::now() + config.retry_initial_backoff().saturating_mul(multiplier).min(config.retry_max_backoff());
-                        if error.class() != crate::reconcile::FailureClass::StaleContext {
-                            log::warn!("reconciliation failed; class={:?}", error.class());
-                        }
-                        reconcile_needed.store(true, Ordering::Release);
-                    }
-                    _ => break Err(RuntimeError::InvalidData),
-                }
-            }
-        }
-        if scan_task.is_none()
-            && tokio::time::Instant::now() >= scan_not_before
-            && reconcile_needed.swap(false, Ordering::AcqRel)
-        {
-            match verify_genesis(&rpc, &ledger_genesis, config.confirmation_timeout()).await {
-                Ok(()) => identity_verified = true,
-                Err(RuntimeError::GenesisMismatch) => break Err(RuntimeError::GenesisMismatch),
-                Err(_) => {
-                    identity_verified = false;
-                    log::warn!("RPC genesis verification unavailable; deferring reconciliation and retrying with backoff");
-                    scan_failures = scan_failures.saturating_add(1);
-                    let multiplier = 1u32.checked_shl(scan_failures.min(16)).unwrap_or(u32::MAX);
-                    scan_not_before = tokio::time::Instant::now() + config.retry_initial_backoff().saturating_mul(multiplier).min(config.retry_max_backoff());
-                    reconcile_needed.store(true, Ordering::Release);
-                    continue;
-                }
-            }
-            let rpc = rpc.clone();
-            let min_slot = stale_floor.unwrap_or(last_slot);
-            let generation = active_generation;
-            let candidate_rebase = pending_rebase.filter(|(candidate_generation, _, fence)| {
-                *candidate_generation == generation
-                    && pre_reconnect_fence == Some((*candidate_generation, *fence))
-                    && fence_generation < *candidate_generation
-                    && live_slot.is_some_and(|slot| slot < *fence)
-            });
-            let scan_floor = candidate_rebase.map_or(min_slot, |(_, floor, _)| floor);
-            let confirmed_live_slot = live_slot;
-            let reconnect_fence = pre_reconnect_fence;
-            let old_fence_generation = fence_generation;
-            let (connected_generation, is_connected, is_live) = *connection.borrow();
-            let force_live_generation = force_live_generation.clone();
-            let timeout = config.confirmation_timeout();
-            scan_task = Some(tokio::spawn(async move {
-                match crate::reconcile::scan(&rpc, Some(scan_floor), timeout).await {
-                    Ok(snapshot) => Ok((snapshot, candidate_rebase, generation)),
-                    Err(error) if error.class() == crate::reconcile::FailureClass::StaleContext => {
-                        match tokio::time::timeout(timeout, rpc.get_slot_with_commitment(CommitmentConfig::confirmed())).await {
-                            Ok(Ok(confirmed_slot)) if confirmed_slot < scan_floor => {
-                                if let Some((fence_gen, fence_slot)) = reconnect_fence.filter(|(reconnect_gen, fence_slot)| {
-                                    *reconnect_gen == generation && old_fence_generation < *reconnect_gen
-                                        && confirmed_live_slot.is_some_and(|slot| slot < *fence_slot)
-                                }) {
-                                    let stream_slot = confirmed_live_slot.unwrap_or(0);
-                                    if fence_gen != generation { return Err((error, min_slot, None, generation)); }
-                                    log::warn!("stale reconciliation context; requested_min_slot={min_slot} rpc_confirmed_slot={confirmed_slot}; scheduling same-chain live stream rebase from slot={stream_slot}");
-                                    return Err((error, min_slot, Some((generation, confirmed_slot, fence_slot)), generation));
-                                }
-                                if is_connected
-                                    && connected_generation == generation
-                                    && !is_live
-                                    && reconnect_fence.is_some_and(|(fence_generation, _)| {
-                                        fence_generation == generation && old_fence_generation < generation
-                                    })
-                                {
-                                    force_live_generation.store(generation, Ordering::Release);
-                                    log::warn!("stale reconciliation context; requested_min_slot={min_slot} rpc_confirmed_slot={confirmed_slot}; requesting live Yellowstone progress before rebase");
-                                    return Err((error, min_slot, None, generation));
-                                }
-                                log::warn!("stale reconciliation context; requested_min_slot={scan_floor} rpc_confirmed_slot={confirmed_slot}; preserving fence until live stream progress");
-                            }
-                            Ok(Ok(confirmed_slot)) => log::warn!("stale reconciliation context; requested_min_slot={scan_floor} rpc_confirmed_slot={confirmed_slot}; preserving fence"),
-                            _ => log::warn!("stale reconciliation context; requested_min_slot={scan_floor} rpc_confirmed_slot=unavailable; preserving fence"),
-                        }
-                        Err((error, scan_floor, None, generation))
-                    }
-                    Err(error) => Err((error, scan_floor, None, generation)),
-                }
-            }));
-        }
+    let state = RuntimeState {
+        ledger,
+        retransmitted,
+        attempted_recent: std::collections::HashMap::new(),
+        scan_interval,
+        recovery_interval,
+        scan_failures: 0,
+        scan_not_before: tokio::time::Instant::now(),
+        last_slot: 0,
+        active_generation: 0,
+        live_slot: None,
+        pre_reconnect_fence: None,
+        fence_generation: 0,
+        identity_verified: true,
+        stale_floor: None,
+        pending_rebase: None,
+        scan_task: None,
     };
-    if let Some(task) = scan_task {
-        task.abort();
-        let _ = task.await;
+    RuntimeContext {
+        config: &config,
+        payer: &payer,
+        rpc,
+        ledger_genesis,
+        events,
+        connection,
+        reconcile_needed,
+        replay_cursor,
+        force_live_generation,
+        state,
+        monitor,
     }
-    monitor.abort();
-    let _ = monitor.await;
-    outcome
+    .run()
+    .await
+}
+
+impl RuntimeContext<'_> {
+    async fn run(self) -> Result<(), RuntimeError> {
+        let Self {
+            config,
+            payer,
+            rpc,
+            ledger_genesis,
+            mut events,
+            mut connection,
+            reconcile_needed,
+            replay_cursor,
+            force_live_generation,
+            mut state,
+            monitor,
+        } = self;
+        let outcome = 'runtime: loop {
+            tokio::select! {
+                signal = tokio::signal::ctrl_c() => { break if signal.is_ok() { Ok(()) } else { Err(RuntimeError::InvalidData) }; }
+                _ = state.scan_interval.tick() => { reconcile_needed.store(true, Ordering::Release); }
+                _ = tokio::time::sleep_until(state.scan_not_before), if state.scan_task.is_none() && reconcile_needed.load(Ordering::Acquire) => {}
+                _ = state.recovery_interval.tick() => {
+                    if state.ledger.replay.unresolved_attempts().next().is_some() {
+                        match verify_genesis(&rpc, &ledger_genesis, config.confirmation_timeout()).await {
+                            Ok(()) => state.identity_verified = true,
+                            Err(RuntimeError::GenesisMismatch) => break Err(RuntimeError::GenesisMismatch),
+                            Err(_) => { state.identity_verified = false; log::warn!("RPC genesis verification unavailable; deferring recovery and funding"); continue; }
+                        }
+                    }
+                    if let Err(error) = recover_all(&config, &rpc, &mut state.ledger, &payer, &mut state.retransmitted).await {
+                        break Err(error);
+                    }
+                }
+                changed = connection.changed() => {
+                    if changed.is_err() { break Err(RuntimeError::InvalidData); }
+                    let connection_state = *connection.borrow_and_update();
+                    let generation = connection_state.generation;
+                    if let Err(error) = state.transition_generation(
+                        generation, &rpc, &ledger_genesis, &config, &reconcile_needed,
+                    ).await {
+                        break Err(error);
+                    }
+                    if !connection_state.is_connected() { reconcile_needed.store(true, Ordering::Release); }
+                }
+                event = events.recv() => match event {
+                    Some(event) => match state.handle_monitor_event(
+                        event, config, &rpc, payer, &ledger_genesis, &connection, &reconcile_needed,
+                    ).await {
+                        Ok(LoopAction::Continue) => continue,
+                        Ok(LoopAction::Proceed) => {}
+                        Err(error) => break 'runtime Err(error),
+                    },
+                    None => break Err(RuntimeError::InvalidData),
+                },
+                result = async { match &mut state.scan_task { Some(task) => Some(task.await), None => std::future::pending().await } } => {
+                    state.scan_task = None;
+                    match result {
+                        Some(Ok(Ok(success))) => match state.handle_scan_success(
+                            success, config, &rpc, payer, &connection, &mut events, &reconcile_needed, &replay_cursor,
+                        ).await {
+                            Ok(LoopAction::Continue) => continue,
+                            Ok(LoopAction::Proceed) => {}
+                            Err(error) => break 'runtime Err(error),
+                        },
+                        Some(Ok(Err(failure))) => match state.handle_scan_failure(
+                            failure, connection.borrow().generation, &reconcile_needed, config,
+                        ) {
+                            LoopAction::Continue => continue,
+                            LoopAction::Proceed => {}
+                        },
+                        _ => break Err(RuntimeError::InvalidData),
+                    }
+                }
+            }
+            if state.scan_task.is_none()
+                && tokio::time::Instant::now() >= state.scan_not_before
+                && reconcile_needed.swap(false, Ordering::AcqRel)
+            {
+                match verify_genesis(&rpc, &ledger_genesis, config.confirmation_timeout()).await {
+                    Ok(()) => state.identity_verified = true,
+                    Err(RuntimeError::GenesisMismatch) => break Err(RuntimeError::GenesisMismatch),
+                    Err(_) => {
+                        state.identity_verified = false;
+                        log::warn!(
+                            "RPC genesis verification unavailable; deferring reconciliation and retrying with backoff"
+                        );
+                        state.schedule_retry(&config);
+                        reconcile_needed.store(true, Ordering::Release);
+                        continue;
+                    }
+                }
+                state.start_scan(
+                    &rpc,
+                    *connection.borrow(),
+                    &force_live_generation,
+                    config.confirmation_timeout(),
+                );
+            }
+        };
+        if let Some(task) = state.scan_task {
+            task.abort();
+            let _ = task.await;
+        }
+        monitor.abort();
+        let _ = monitor.await;
+        outcome
+    }
 }
 
 async fn handle_account_update(
@@ -380,15 +773,29 @@ async fn handle_account_update(
     min_context_slot: u64,
     attempted_recent: &mut std::collections::HashMap<String, tokio::time::Instant>,
 ) -> Result<(), RuntimeError> {
-    let Some(account) = update.account else { return Ok(()); };
+    let Some(account) = update.account else {
+        return Ok(());
+    };
     let (Ok(key), Ok(owner)) = (
         solana_pubkey::Pubkey::try_from(account.pubkey.as_slice()),
         solana_pubkey::Pubkey::try_from(account.owner.as_slice()),
-    ) else { return Ok(()); };
+    ) else {
+        return Ok(());
+    };
     let Ok(state) = crate::chain::decode_curve(&key, &owner, &account.data) else {
         return Ok(());
     };
-    fund_candidate(config, rpc, payer, ledger, key, state, min_context_slot, attempted_recent).await
+    fund_candidate(
+        config,
+        rpc,
+        payer,
+        ledger,
+        key,
+        state,
+        min_context_slot,
+        attempted_recent,
+    )
+    .await
 }
 
 async fn fund_candidate(
@@ -403,7 +810,9 @@ async fn fund_candidate(
 ) -> Result<(), RuntimeError> {
     let key_string = key.to_string();
     if !crate::chain::fundable(&state)
-        || attempted_recent.get(&key_string).is_some_and(|when| when.elapsed() < config.attempt_backoff())
+        || attempted_recent
+            .get(&key_string)
+            .is_some_and(|when| when.elapsed() < config.attempt_backoff())
     {
         return Ok(());
     }
@@ -444,7 +853,13 @@ async fn recover_all(
             }
             Err(_) => {
                 if let Some(attempt) = ledger.replay.attempts.get(&signature) {
-                    log::warn!("{} recovery unavailable; curve={} mint={} signature={}", attempt.operation, attempt.curve, attempt.mint, signature);
+                    log::warn!(
+                        "{} recovery unavailable; curve={} mint={} signature={}",
+                        attempt.operation,
+                        attempt.curve,
+                        attempt.mint,
+                        signature
+                    );
                 }
                 false
             }
@@ -452,13 +867,25 @@ async fn recover_all(
             Ok(crate::submission::RecoveryResult::Settled) => false,
             Ok(crate::submission::RecoveryResult::NeverSubmitted) => {
                 if let Some(attempt) = ledger.replay.attempts.get(&signature) {
-                    log::info!("{} was never submitted; curve={} mint={} signature={}", attempt.operation, attempt.curve, attempt.mint, signature);
+                    log::info!(
+                        "{} was never submitted; curve={} mint={} signature={}",
+                        attempt.operation,
+                        attempt.curve,
+                        attempt.mint,
+                        signature
+                    );
                 }
                 false
             }
             Ok(crate::submission::RecoveryResult::ExpiredUnresolved) => {
                 if let Some(attempt) = ledger.replay.attempts.get(&signature) {
-                    log::info!("{} expired unresolved; curve={} mint={} signature={}", attempt.operation, attempt.curve, attempt.mint, signature);
+                    log::info!(
+                        "{} expired unresolved; curve={} mint={} signature={}",
+                        attempt.operation,
+                        attempt.curve,
+                        attempt.mint,
+                        signature
+                    );
                 }
                 false
             }
@@ -606,8 +1033,6 @@ async fn fund_one(
     if fund_attempts >= config.max_transaction_attempts || unresolved {
         return Ok(());
     }
-    use solana_commitment_config::CommitmentConfig as RpcCommitment;
-    use solana_rpc_client::api::config::RpcAccountInfoConfig;
     // The send-time account fetch is context-pinned to the observation that caused this work.
     let context = RpcAccountInfoConfig {
         commitment: Some(RpcCommitment::confirmed()),
@@ -701,7 +1126,12 @@ async fn fund_one(
                     return Err(RuntimeError::Ledger(error));
                 }
                 Err(_) => {
-                    log::warn!("fund settlement remains unresolved; curve={} mint={} signature={}", curve, state.mint, signature)
+                    log::warn!(
+                        "fund settlement remains unresolved; curve={} mint={} signature={}",
+                        curve,
+                        state.mint,
+                        signature
+                    )
                 }
                 Ok(_) => {}
             }
@@ -709,7 +1139,12 @@ async fn fund_one(
         Err(crate::submission::SubmissionError::Ledger(error)) => {
             return Err(RuntimeError::Ledger(error));
         }
-        Err(_) => log::warn!("fund submission uncertain; curve={} mint={} signature={}", curve, state.mint, signature),
+        Err(_) => log::warn!(
+            "fund submission uncertain; curve={} mint={} signature={}",
+            curve,
+            state.mint,
+            signature
+        ),
     }
     Ok(())
 }
@@ -723,8 +1158,6 @@ async fn preflight_funding(
     coverage_lamports: u64,
     min_slot: u64,
 ) -> Result<(), RuntimeError> {
-    use solana_message::VersionedMessage;
-    use solana_rpc_client::api::config::RpcSimulateTransactionConfig;
     let VersionedMessage::V1(message) = &tx.message else {
         return Err(RuntimeError::InvalidData);
     };
@@ -806,8 +1239,6 @@ async fn preflight_claim(
     rpc: &RpcClient,
     tx: &solana_transaction::versioned::VersionedTransaction,
 ) -> Result<(), RuntimeError> {
-    use solana_message::VersionedMessage;
-    use solana_rpc_client::api::config::RpcSimulateTransactionConfig;
     let VersionedMessage::V1(message) = &tx.message else {
         return Err(RuntimeError::InvalidData);
     };
@@ -866,7 +1297,6 @@ fn decode_global_config(
     owner: &solana_pubkey::Pubkey,
     data: &[u8],
 ) -> Result<lastbuy_sdk::accounts::GlobalConfig, RuntimeError> {
-    use borsh::BorshDeserialize;
     let (discriminator, mut payload) = data
         .split_at_checked(lastbuy_sdk::ANCHOR_DISCRIMINATOR_SIZE)
         .ok_or(RuntimeError::InvalidData)?;
@@ -914,9 +1344,20 @@ fn record_claim_outcome(summary: &mut ClaimSummary, outcome: ClaimOutcome) {
 
 fn log_claim_deferred(item: &crate::ledger::FundedRecord, reason: &str, signature: Option<&str>) {
     if let Some(signature) = signature {
-        log::info!("claim deferred; curve={} mint={} reason={} signature={}", item.curve, item.mint, reason, signature);
+        log::info!(
+            "claim deferred; curve={} mint={} reason={} signature={}",
+            item.curve,
+            item.mint,
+            reason,
+            signature
+        );
     } else {
-        log::info!("claim deferred; curve={} mint={} reason={}", item.curve, item.mint, reason);
+        log::info!(
+            "claim deferred; curve={} mint={} reason={}",
+            item.curve,
+            item.mint,
+            reason
+        );
     }
 }
 
@@ -975,15 +1416,27 @@ pub async fn claim_rewards(config: Config) -> Result<ClaimSummary, RuntimeError>
                         | crate::submission::SubmissionError::Rpc(_)
                 ) {
                     summary.deferred += 1;
-                    log::info!("claim deferred; curve={} mint={} reason=rpc_or_timeout", item.curve, item.mint);
+                    log::info!(
+                        "claim deferred; curve={} mint={} reason=rpc_or_timeout",
+                        item.curve,
+                        item.mint
+                    );
                 } else {
                     summary.failed += 1;
-                    log::warn!("claim failed; curve={} mint={} reason=submission_policy_or_evidence", item.curve, item.mint);
+                    log::warn!(
+                        "claim failed; curve={} mint={} reason=submission_policy_or_evidence",
+                        item.curve,
+                        item.mint
+                    );
                 }
             }
             Err(_) => {
                 summary.failed += 1;
-                log::warn!("claim failed; curve={} mint={} reason=invalid_data_or_rpc", item.curve, item.mint);
+                log::warn!(
+                    "claim failed; curve={} mint={} reason=invalid_data_or_rpc",
+                    item.curve,
+                    item.mint
+                );
             }
         }
     }
@@ -997,9 +1450,6 @@ async fn claim_one(
     ledger: &mut Ledger,
     item: &crate::ledger::FundedRecord,
 ) -> Result<ClaimOutcome, RuntimeError> {
-    use borsh::BorshDeserialize;
-    use solana_commitment_config::CommitmentConfig as RpcCommitment;
-    use solana_rpc_client::api::config::RpcAccountInfoConfig;
     let mint = solana_pubkey::Pubkey::from_str(&item.mint).map_err(|_| RuntimeError::Identity)?;
     let curve = solana_pubkey::Pubkey::from_str(&item.curve).map_err(|_| RuntimeError::Identity)?;
     let config_key = lastbuy_sdk::pda::derive_global_config().0;
@@ -1123,7 +1573,12 @@ async fn claim_one(
         if let crate::submission::SubmissionError::Ledger(error) = error {
             return Err(RuntimeError::Ledger(error));
         }
-        log::warn!("claim submission uncertain; curve={} mint={} signature={}", curve, claim_mint, signature);
+        log::warn!(
+            "claim submission uncertain; curve={} mint={} signature={}",
+            curve,
+            claim_mint,
+            signature
+        );
         return match crate::submission::recover_attempt(
             rpc,
             ledger,
@@ -1161,7 +1616,8 @@ async fn claim_one(
             config.confirmation_timeout(),
             false,
         )
-        .await {
+        .await
+        {
             Ok(result) => result,
             Err(crate::submission::SubmissionError::Ledger(error)) => {
                 return Err(RuntimeError::Ledger(error));
@@ -1176,7 +1632,12 @@ async fn claim_one(
                     log_claim_deferred(item, "rpc_or_timeout", Some(&signature));
                     return Ok(ClaimOutcome::Deferred);
                 }
-                log::warn!("claim failed; curve={} mint={} reason=submission_recovery_evidence signature={}", curve, mint, signature);
+                log::warn!(
+                    "claim failed; curve={} mint={} reason=submission_recovery_evidence signature={}",
+                    curve,
+                    mint,
+                    signature
+                );
                 return Ok(ClaimOutcome::Failed);
             }
         };
@@ -1202,7 +1663,7 @@ async fn claim_one(
             }
             crate::submission::RecoveryResult::Pending
             | crate::submission::RecoveryResult::Sent => {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await
+                tokio::time::sleep(CLAIM_CONFIRMATION_POLL_PERIOD).await
             }
         }
     }

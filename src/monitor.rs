@@ -1,8 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -15,7 +14,9 @@ use tokio::{
     sync::{mpsc, watch},
     time::Instant,
 };
-use yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcClient, GeyserGrpcClientError};
+use yellowstone_grpc_client::{
+    ClientTlsConfig, GeyserGrpcClient, GeyserGrpcClientError, GeyserStream, SubscribeRequestSink,
+};
 use yellowstone_grpc_proto::geyser::{
     CommitmentLevel, SubscribeRequest, SubscribeRequestFilterAccounts,
     SubscribeRequestFilterAccountsFilter, SubscribeRequestFilterAccountsFilterMemcmp,
@@ -23,6 +24,12 @@ use yellowstone_grpc_proto::geyser::{
     subscribe_request_filter_accounts_filter::Filter,
     subscribe_request_filter_accounts_filter_memcmp::Data, subscribe_update::UpdateOneof,
 };
+
+const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+const RECONNECT_JITTER_MAX_MILLIS: u64 = 251;
+const REPLAY_REOPEN_INTERVAL: Duration = Duration::from_secs(1);
+const SUBSCRIPTION_PING_ID: i32 = 0;
 
 pub struct MonitorConfig {
     pub endpoint: String,
@@ -33,8 +40,39 @@ pub struct MonitorConfig {
 }
 
 pub enum MonitorEvent {
-    Account { generation: u64, update: SubscribeUpdateAccount },
-    Slot { generation: u64, live: bool, slot: u64 },
+    Account {
+        generation: u64,
+        update: SubscribeUpdateAccount,
+    },
+    Slot {
+        generation: u64,
+        live: bool,
+        slot: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubscriptionMode {
+    #[default]
+    Disconnected,
+    Replay,
+    Live,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionState {
+    pub generation: u64,
+    pub mode: SubscriptionMode,
+}
+
+impl ConnectionState {
+    pub fn is_connected(self) -> bool {
+        self.mode != SubscriptionMode::Disconnected
+    }
+
+    pub fn is_live(self) -> bool {
+        self.mode == SubscriptionMode::Live
+    }
 }
 
 fn memcmp(offset: u64, bytes: Vec<u8>) -> SubscribeRequestFilterAccountsFilter {
@@ -88,66 +126,161 @@ pub fn subscription_request(global_config: &str, from_slot: Option<u64>) -> Subs
 pub async fn run(
     config: MonitorConfig,
     sender: mpsc::Sender<MonitorEvent>,
-    connection: watch::Sender<(u64, bool, bool)>,
+    connection: watch::Sender<ConnectionState>,
     reconcile_needed: Arc<AtomicBool>,
     replay_cursor: Arc<Mutex<Option<u64>>>,
     force_live_generation: Arc<AtomicU64>,
 ) {
-    let mut last_slot: Option<u64> = None;
-    let mut generation = 0u64;
-    let mut delay = Duration::from_secs(1);
-    let mut replay = true;
+    let mut reconnect = ReconnectState::default();
     loop {
         if sender.is_closed() {
             return;
         }
         if let Ok(cursor) = replay_cursor.lock() {
-            last_slot = *cursor;
+            reconnect.last_slot = *cursor;
         }
-        let from_slot = if replay {
-            last_slot.map(|slot| slot.saturating_sub(config.replay_overlap))
+        let from_slot = if reconnect.mode == ReconnectMode::Replay {
+            reconnect
+                .last_slot
+                .map(|slot| slot.saturating_sub(config.replay_overlap))
         } else {
             None
         };
-        let result = consume(
+        let outcome = consume(
             &config,
             &sender,
             &connection,
-            &mut generation,
+            &mut reconnect.generation,
             &reconcile_needed,
             from_slot,
-            &mut last_slot,
+            &mut reconnect.last_slot,
             &replay_cursor,
             &force_live_generation,
         )
         .await;
         let state = *connection.borrow();
-        if state.0 == generation && state.1 {
+        if state.generation == reconnect.generation && state.is_connected() {
             reconcile_needed.store(true, Ordering::Release);
-            set_connection(&connection, generation, false, state.2);
+            set_connection(
+                &connection,
+                reconnect.generation,
+                SubscriptionMode::Disconnected,
+            );
         }
         // Retry live after a rejected or unavailable replay; a full scan provides recovery.
-        replay = from_slot.is_none();
-        if result {
-            delay = Duration::from_secs(1);
+        reconnect.mode = if from_slot.is_none() {
+            ReconnectMode::Replay
+        } else {
+            ReconnectMode::Live
+        };
+        if outcome.resets_backoff() {
+            reconnect.delay = INITIAL_RECONNECT_DELAY;
         }
         let jitter = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| u64::from(d.subsec_millis()) % 251)
+            .map(|d| u64::from(d.subsec_millis()) % RECONNECT_JITTER_MAX_MILLIS)
             .unwrap_or(0);
-        tokio::time::sleep(delay + Duration::from_millis(jitter)).await;
-        delay = (delay * 2).min(Duration::from_secs(30));
+        tokio::time::sleep(reconnect.delay + Duration::from_millis(jitter)).await;
+        reconnect.delay = (reconnect.delay * 2).min(MAX_RECONNECT_DELAY);
     }
 }
 
-fn set_connection(connection: &watch::Sender<(u64, bool, bool)>, generation: u64, connected: bool, live: bool) {
-    connection.send_replace((generation, connected, live));
+struct ReconnectState {
+    last_slot: Option<u64>,
+    generation: u64,
+    delay: Duration,
+    mode: ReconnectMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReconnectMode {
+    Replay,
+    Live,
+}
+
+impl ReconnectState {
+    fn new() -> Self {
+        Self {
+            last_slot: None,
+            generation: 0,
+            delay: INITIAL_RECONNECT_DELAY,
+            mode: ReconnectMode::Replay,
+        }
+    }
+}
+
+impl Default for ReconnectState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConsumeOutcome {
+    Ended { progressed: bool },
+    ReplayRecoveredToLive,
+}
+
+impl ConsumeOutcome {
+    fn resets_backoff(self) -> bool {
+        match self {
+            Self::Ended { progressed } => progressed,
+            Self::ReplayRecoveredToLive => true,
+        }
+    }
+}
+
+fn set_connection(
+    connection: &watch::Sender<ConnectionState>,
+    generation: u64,
+    mode: SubscriptionMode,
+) {
+    connection.send_replace(ConnectionState { generation, mode });
 }
 
 struct SlotProgress {
     highest: Option<u64>,
     deadline: Instant,
     timeout: Duration,
+}
+
+struct ActiveStream {
+    generation: u64,
+    replay_requested: bool,
+    progress: SlotProgress,
+    _client: GeyserGrpcClient,
+    sink: SubscribeRequestSink,
+    stream: GeyserStream,
+}
+
+impl ActiveStream {
+    fn new(
+        generation: u64,
+        replay_requested: bool,
+        timeout: Duration,
+        client: GeyserGrpcClient,
+        sink: SubscribeRequestSink,
+        stream: GeyserStream,
+    ) -> Self {
+        Self {
+            generation,
+            replay_requested,
+            progress: SlotProgress::new(timeout, Instant::now()),
+            _client: client,
+            sink,
+            stream,
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        !self.replay_requested
+    }
+
+    fn ended(&self) -> ConsumeOutcome {
+        ConsumeOutcome::Ended {
+            progressed: self.progress.highest.is_some(),
+        }
+    }
 }
 
 impl SlotProgress {
@@ -180,14 +313,56 @@ fn grpc_status_code(error: &GeyserGrpcClientError) -> Option<tonic::Code> {
 async fn consume(
     config: &MonitorConfig,
     sender: &mpsc::Sender<MonitorEvent>,
-    connection: &watch::Sender<(u64, bool, bool)>,
+    connection: &watch::Sender<ConnectionState>,
     generation: &mut u64,
     reconcile_needed: &AtomicBool,
     from_slot: Option<u64>,
     last_slot: &mut Option<u64>,
     replay_cursor: &Arc<Mutex<Option<u64>>>,
     force_live_generation: &Arc<AtomicU64>,
-) -> bool {
+) -> ConsumeOutcome {
+    let replay_requested = from_slot.is_some();
+    let Some((client, sink, stream)) = establish_subscription(config, from_slot).await else {
+        return ConsumeOutcome::Ended { progressed: false };
+    };
+    reconcile_needed.store(true, Ordering::Release);
+    *generation = generation.saturating_add(1);
+    let connection_generation = *generation;
+    set_connection(
+        connection,
+        connection_generation,
+        if replay_requested {
+            SubscriptionMode::Replay
+        } else {
+            SubscriptionMode::Live
+        },
+    );
+    log::info!(
+        "Yellowstone gRPC subscription established; replay_requested={replay_requested}; from_slot={from_slot:?}"
+    );
+    let mut active = ActiveStream::new(
+        connection_generation,
+        replay_requested,
+        config.idle_timeout,
+        client,
+        sink,
+        stream,
+    );
+    read_stream(
+        &mut active,
+        sender,
+        reconcile_needed,
+        replay_cursor,
+        last_slot,
+        force_live_generation,
+    )
+    .await
+}
+
+async fn establish_subscription(
+    config: &MonitorConfig,
+    from_slot: Option<u64>,
+) -> Option<(GeyserGrpcClient, SubscribeRequestSink, GeyserStream)> {
     let replay_requested = from_slot.is_some();
     let builder = match GeyserGrpcClient::build_from_shared(config.endpoint.clone())
         .and_then(|b| b.x_token(config.token.clone()))
@@ -196,7 +371,7 @@ async fn consume(
         Ok(builder) => builder,
         Err(_) => {
             log::warn!("monitor configuration rejected; replay_requested={replay_requested}");
-            return false;
+            return None;
         }
     };
     let mut client = match tokio::time::timeout(config.idle_timeout, builder.connect()).await {
@@ -205,10 +380,10 @@ async fn consume(
             log::warn!(
                 "monitor transport connection failed or timed out; replay_requested={replay_requested}"
             );
-            return false;
+            return None;
         }
     };
-    let (mut sink, mut stream) = match tokio::time::timeout(
+    let (sink, stream) = match tokio::time::timeout(
         config.idle_timeout,
         client.subscribe_with_request(Some(subscription_request(&config.global_config, from_slot))),
     )
@@ -220,35 +395,49 @@ async fn consume(
                 "monitor subscription failed; grpc_code={:?} replay_requested={replay_requested}",
                 grpc_status_code(&error)
             );
-            return false;
+            return None;
         }
         Err(_) => {
             log::warn!("monitor subscription timed out; replay_requested={replay_requested}");
-            return false;
+            return None;
         }
     };
-    reconcile_needed.store(true, Ordering::Release);
-    *generation = generation.saturating_add(1);
-    let connection_generation = *generation;
-    set_connection(connection, connection_generation, true, !replay_requested);
-    log::info!("Yellowstone gRPC subscription established; replay_requested={replay_requested}; from_slot={from_slot:?}");
-    let mut progressed = false;
-    let mut progress = SlotProgress::new(config.idle_timeout, Instant::now());
+    Some((client, sink, stream))
+}
+
+async fn read_stream(
+    active: &mut ActiveStream,
+    sender: &mpsc::Sender<MonitorEvent>,
+    reconcile_needed: &AtomicBool,
+    replay_cursor: &Arc<Mutex<Option<u64>>>,
+    last_slot: &mut Option<u64>,
+    force_live_generation: &Arc<AtomicU64>,
+) -> ConsumeOutcome {
+    let replay_requested = active.replay_requested;
     loop {
-        if replay_requested && force_live_generation.load(Ordering::Acquire) == connection_generation {
-            let _ = force_live_generation.compare_exchange(connection_generation, 0, Ordering::AcqRel, Ordering::Acquire);
-            log::info!("monitor reopening replay subscription as live after stale-context recovery request");
-            return true;
+        if active.replay_requested
+            && force_live_generation.load(Ordering::Acquire) == active.generation
+        {
+            let _ = force_live_generation.compare_exchange(
+                active.generation,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            log::info!(
+                "monitor reopening replay subscription as live after stale-context recovery request"
+            );
+            return ConsumeOutcome::ReplayRecoveredToLive;
         }
-        if Instant::now() >= progress.deadline {
+        if Instant::now() >= active.progress.deadline {
             log::warn!(
                 "monitor confirmed slot progress stalled; replay_requested={replay_requested}"
             );
-            return progressed;
+            return active.ended();
         }
         let update = match tokio::select! {
-            _ = async { if replay_requested { tokio::time::sleep(Duration::from_secs(1)).await } else { std::future::pending().await } } => continue,
-            result = tokio::time::timeout_at(progress.deadline, stream.next()) => result,
+            _ = async { if active.replay_requested { tokio::time::sleep(REPLAY_REOPEN_INTERVAL).await } else { std::future::pending().await } } => continue,
+            result = tokio::time::timeout_at(active.progress.deadline, active.stream.next()) => result,
         } {
             Ok(Some(Ok(update))) => update,
             Ok(Some(Err(status))) => {
@@ -256,26 +445,28 @@ async fn consume(
                     "monitor stream failed; grpc_code={:?} replay_requested={replay_requested}",
                     status.code()
                 );
-                return progressed;
+                return active.ended();
             }
             Ok(None) => {
                 log::warn!("monitor stream ended; replay_requested={replay_requested}");
-                return progressed;
+                return active.ended();
             }
             Err(_) => {
                 log::warn!(
                     "monitor confirmed slot progress stalled; replay_requested={replay_requested}"
                 );
-                return progressed;
+                return active.ended();
             }
         };
         let event = match update.update_oneof {
             Some(UpdateOneof::Ping(_)) => {
                 if !matches!(
                     tokio::time::timeout_at(
-                        progress.deadline,
-                        sink.send(SubscribeRequest {
-                            ping: Some(SubscribeRequestPing { id: 0 }),
+                        active.progress.deadline,
+                        active.sink.send(SubscribeRequest {
+                            ping: Some(SubscribeRequestPing {
+                                id: SUBSCRIPTION_PING_ID
+                            }),
                             ..Default::default()
                         })
                     )
@@ -285,14 +476,21 @@ async fn consume(
                     log::warn!(
                         "monitor ping response failed or slot progress stalled; replay_requested={replay_requested}"
                     );
-                    return progressed;
+                    return active.ended();
                 }
                 continue;
             }
-            Some(UpdateOneof::Account(account)) => Some(MonitorEvent::Account { generation: connection_generation, update: account }),
+            Some(UpdateOneof::Account(account)) => Some(MonitorEvent::Account {
+                generation: active.generation,
+                update: account,
+            }),
             Some(UpdateOneof::Slot(slot)) => {
-                progressed |= progress.observe(slot.slot, Instant::now());
-                Some(MonitorEvent::Slot { generation: connection_generation, live: !replay_requested, slot: slot.slot })
+                active.progress.observe(slot.slot, Instant::now());
+                Some(MonitorEvent::Slot {
+                    generation: active.generation,
+                    live: active.is_live(),
+                    slot: slot.slot,
+                })
             }
             _ => None,
         };
@@ -311,10 +509,12 @@ async fn consume(
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     if !reconcile_needed.swap(true, Ordering::AcqRel) {
-                        log::warn!("monitor event queue full; reconciliation required; replay_requested={replay_requested}");
+                        log::warn!(
+                            "monitor event queue full; reconciliation required; replay_requested={replay_requested}"
+                        );
                     }
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => return progressed,
+                Err(mpsc::error::TrySendError::Closed(_)) => return active.ended(),
             }
         }
     }
@@ -326,15 +526,36 @@ mod tests {
     #[tokio::test]
     async fn reconnect_state_is_delivered_when_event_queue_is_full() {
         let (events, mut event_rx) = mpsc::channel(1);
-        events.try_send(MonitorEvent::Slot { generation: 1, live: true, slot: 1 }).unwrap();
-        let (connection, mut state) = watch::channel((0, false, false));
-        set_connection(&connection, 1, true, true);
+        events
+            .try_send(MonitorEvent::Slot {
+                generation: 1,
+                live: true,
+                slot: 1,
+            })
+            .unwrap();
+        let (connection, mut state) = watch::channel(ConnectionState::default());
+        set_connection(&connection, 1, SubscriptionMode::Live);
         state.changed().await.unwrap();
-        assert_eq!(*state.borrow_and_update(), (1, true, true));
-        set_connection(&connection, 2, true, true);
+        assert_eq!(
+            *state.borrow_and_update(),
+            ConnectionState {
+                generation: 1,
+                mode: SubscriptionMode::Live
+            }
+        );
+        set_connection(&connection, 2, SubscriptionMode::Live);
         state.changed().await.unwrap();
-        assert_eq!(*state.borrow_and_update(), (2, true, true));
-        assert!(matches!(event_rx.try_recv(), Ok(MonitorEvent::Slot { slot: 1, .. })));
+        assert_eq!(
+            *state.borrow_and_update(),
+            ConnectionState {
+                generation: 2,
+                mode: SubscriptionMode::Live
+            }
+        );
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(MonitorEvent::Slot { slot: 1, .. })
+        ));
     }
     #[test]
     fn status_diagnostics_extract_only_code() {
