@@ -10,14 +10,24 @@ The default state directory is `~/.local/state/lastbuy-funder`. Keep this direct
 
 ## Commands
 
-* `funder init` creates missing configuration templates.
+* `funder init` creates missing basic and secrets configuration templates.
 * `funder check` reads the key, RPC genesis, LastBuy program and GlobalConfig, and tests a Yellowstone connection. It does not submit transactions or modify state.
 * `funder run` monitors and reconciles eligible graduated curves, then submits migration funding according to current on-chain state and configured limits. Stop it cleanly before running another ledger-writing command.
 * `funder claim-rewards` performs one pass over curves recorded as funded. Run it after stopping `run`; eligible claims are submitted and not-yet-ready curves remain in the ledger for a future pass. Independent curves continue after an individual failure, and the command returns failure if any claim failed.
 * `funder profit` reads the local ledger only. It reports successful finalized claim count, signed payer balance deltas in lamports and SOL, and unresolved attempts. The delta includes the actual transaction fee and rent impact recorded for successful claims. Funding costs, failed claims, and token value are excluded.
 * `funder reset-ledger` removes the active funder ledger under its writer lock. Stop `run` and `claim-rewards` first. Reset permanently removes the funded-curve claim list and profit history; make a backup first. An absent ledger is a successful no-op. Keeper data is not touched.
 
-Both `profit` and `reset-ledger` work offline and do not load credentials. `run` and `check` require both RPC and Yellowstone gRPC URLs; `claim-rewards` requires RPC only. `FUNDER_STATE_DIR` applies to local and online commands. Online settings can be overridden with `FUNDER_RPC_URL`, `FUNDER_GRPC_URL`, `FUNDER_GRPC_X_TOKEN`, `FUNDER_KEYPAIR_PATH`, `FUNDER_STATE_DIR`, `FUNDER_LOG`, `FUNDER_LOG_FORMAT`, and corresponding `FUNDER_*` names for fields in `funder.toml`, including `FUNDER_MAX_TOTAL_FEE_LAMPORTS`. The environment takes precedence over the secrets file, which takes precedence over defaults. Config paths are passed with `--config`; `--log` overrides the log filter.
+Both `profit` and `reset-ledger` work offline and do not load credentials or advanced settings. `run` and `check` require both RPC and Yellowstone gRPC URLs; `claim-rewards` requires RPC only. Environment variables override file values. Secrets provide RPC credentials when environment values are absent. Existing `FUNDER_*` overrides remain available for supported settings. Config paths are passed with `--config`, and `--log` overrides the log filter.
+
+## Advanced configuration
+
+Basic settings in `funder.toml` include keypair, scan interval, max transaction attempts, logging, state, and priority fee policy. `max_transaction_attempts` defaults to 3 and caps funding attempts recorded in the ledger per curve across restarts. It also caps same-signature recovery retransmissions per process invocation at one less than its value for both funding and claims. The fee cap remains discoverable there.
+
+For runtime tuning, copy `funder.advanced.example.toml` beside `funder.toml` as `funder.advanced.toml`. The sample has commented values, so it changes nothing until you uncomment settings. `run`, `check`, and `claim-rewards` read this file. `profit` and `reset-ledger` skip it. The advanced file is optional. Mount it alongside the basic config when you use online commands.
+
+Advanced values override matching inline values in `funder.toml`. Unset advanced keys leave existing inline values in effect. Environment overrides take precedence over both files. Queue, gRPC, replay, compute and loaded account limits, confirmation timeout, and backoff tuning belong in the advanced file for new configurations.
+
+When upgrading a flat configuration, move these keys from `funder.toml` into the sibling advanced file: `monitor_queue_capacity`, `grpc_idle_timeout_seconds`, `retry_initial_backoff_seconds`, `retry_max_backoff_seconds`, `replay_overlap`, `compute_unit_limit`, `loaded_accounts_data_size_limit`, `confirmation_timeout_seconds`, and `attempt_backoff_seconds`. Remove the retired `max_transaction_size_bytes` TOML key and `FUNDER_MAX_TRANSACTION_SIZE_BYTES` environment setting.
 
 `max_total_fee_lamports` caps the transaction fee, including base signature fees and priority fee. Its default is 15,000 lamports. `priority_fee_lamports` must not exceed this cap; `max_priority_fee_lamports` separately bounds the priority component requested by the client.
 
