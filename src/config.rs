@@ -73,6 +73,42 @@ pub enum ConfigError {
     InvalidRetryRange,
     #[error("invalid configuration: priority fee exceeds configured cap")]
     PriorityFeeExceedsCap,
+    #[error("invalid configuration: log_format must be text or json")]
+    InvalidLogFormat,
+    #[error("invalid advanced configuration file syntax")]
+    AdvancedToml,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+impl std::str::FromStr for LogFormat {
+    type Err = ();
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct AdvancedConfig {
+    monitor_queue_capacity: Option<usize>,
+    grpc_idle_timeout_seconds: Option<u64>,
+    retry_initial_backoff_seconds: Option<u64>,
+    retry_max_backoff_seconds: Option<u64>,
+    replay_overlap: Option<u64>,
+    compute_unit_limit: Option<u32>,
+    loaded_accounts_data_size_limit: Option<u32>,
+    confirmation_timeout_seconds: Option<u64>,
+    attempt_backoff_seconds: Option<u64>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -83,7 +119,7 @@ pub struct Config {
     pub keypair_path: PathBuf,
     pub state_dir: PathBuf,
     pub log: String,
-    pub log_format: String,
+    pub log_format: LogFormat,
     pub monitor_queue_capacity: usize,
     pub scan_interval_seconds: u64,
     pub grpc_idle_timeout_seconds: u64,
@@ -95,10 +131,9 @@ pub struct Config {
     pub priority_fee_lamports: u64,
     pub max_priority_fee_lamports: u64,
     pub max_total_fee_lamports: u64,
-    pub max_transaction_size_bytes: usize,
     pub confirmation_timeout_seconds: u64,
     pub attempt_backoff_seconds: u64,
-    pub max_attempts: usize,
+    pub max_transaction_attempts: usize,
     #[serde(skip)]
     pub grpc_x_token: Option<String>,
 }
@@ -110,7 +145,7 @@ impl Default for Config {
             keypair_path: "~/.config/solana/id.json".into(),
             state_dir: "~/.local/state/lastbuy-funder".into(),
             log: "info".into(),
-            log_format: "text".into(),
+            log_format: LogFormat::Text,
             monitor_queue_capacity: 1024,
             scan_interval_seconds: 300,
             grpc_idle_timeout_seconds: 30,
@@ -122,10 +157,9 @@ impl Default for Config {
             priority_fee_lamports: 1000,
             max_priority_fee_lamports: 10000,
             max_total_fee_lamports: 15_000,
-            max_transaction_size_bytes: 1232,
             confirmation_timeout_seconds: 150,
             attempt_backoff_seconds: 10,
-            max_attempts: 3,
+            max_transaction_attempts: 3,
             grpc_x_token: None,
         }
     }
@@ -163,10 +197,22 @@ impl Config {
         require_grpc: bool,
     ) -> Result<Self, ConfigError> {
         let contents = fs::read_to_string(path)?;
-        let mut config: Self = toml::from_str(&contents).map_err(|_| ConfigError::Toml)?;
+        let mut input: toml::Table = toml::from_str(&contents).map_err(|_| ConfigError::Toml)?;
+        input.remove("max_transaction_size_bytes");
+        let mut config: Self = toml::Value::Table(input)
+            .try_into()
+            .map_err(|_| ConfigError::Toml)?;
+        if !local {
+            load_advanced(path, &mut config)?;
+        }
         env_path("FUNDER_STATE_DIR", &mut config.state_dir)?;
         env_string("FUNDER_LOG", &mut config.log)?;
-        env_string("FUNDER_LOG_FORMAT", &mut config.log_format)?;
+        if let Some(value) = env::var_os("FUNDER_LOG_FORMAT") {
+            let value = value
+                .into_string()
+                .map_err(|_| ConfigError::Utf8("FUNDER_LOG_FORMAT"))?;
+            config.log_format = value.parse().map_err(|_| ConfigError::InvalidLogFormat)?;
+        }
         if !local {
             let secrets_path = path.with_file_name("funder.secrets.toml");
             if secrets_path.exists() {
@@ -237,10 +283,6 @@ impl Config {
                 &mut config.max_total_fee_lamports,
             )?;
             env_number(
-                "FUNDER_MAX_TRANSACTION_SIZE_BYTES",
-                &mut config.max_transaction_size_bytes,
-            )?;
-            env_number(
                 "FUNDER_CONFIRMATION_TIMEOUT_SECONDS",
                 &mut config.confirmation_timeout_seconds,
             )?;
@@ -248,16 +290,16 @@ impl Config {
                 "FUNDER_ATTEMPT_BACKOFF_SECONDS",
                 &mut config.attempt_backoff_seconds,
             )?;
-            env_number("FUNDER_MAX_ATTEMPTS", &mut config.max_attempts)?;
+            env_number(
+                "FUNDER_MAX_TRANSACTION_ATTEMPTS",
+                &mut config.max_transaction_attempts,
+            )?;
         }
         if let Some(log) = log_override {
             config.log = log.into();
         }
         config.keypair_path = expand_home(&config.keypair_path);
         config.state_dir = expand_home(&config.state_dir);
-        if !matches!(config.log_format.as_str(), "text" | "json") {
-            return Err(ConfigError::Utf8("FUNDER_LOG_FORMAT"));
-        }
         if !local {
             config.validate_online()?;
             if config.rpc_url.is_empty() {
@@ -324,11 +366,7 @@ impl Config {
                 "loaded_accounts_data_size_limit",
                 self.loaded_accounts_data_size_limit as usize,
             ),
-            (
-                "max_transaction_size_bytes",
-                self.max_transaction_size_bytes,
-            ),
-            ("max_attempts", self.max_attempts),
+            ("max_transaction_attempts", self.max_transaction_attempts),
         ] {
             if value == 0 {
                 return Err(ConfigError::InvalidLimit(name));
@@ -371,6 +409,37 @@ fn expand_home(path: &Path) -> PathBuf {
     } else {
         path.into()
     }
+}
+
+fn load_advanced(path: &Path, config: &mut Config) -> Result<(), ConfigError> {
+    let contents = match fs::read_to_string(path.with_file_name("funder.advanced.toml")) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let advanced: AdvancedConfig =
+        toml::from_str(&contents).map_err(|_| ConfigError::AdvancedToml)?;
+    macro_rules! apply {
+        ($($field:ident),* $(,)?) => {
+            $(
+                if let Some(value) = advanced.$field {
+                    config.$field = value;
+                }
+            )*
+        };
+    }
+    apply!(
+        monitor_queue_capacity,
+        grpc_idle_timeout_seconds,
+        retry_initial_backoff_seconds,
+        retry_max_backoff_seconds,
+        replay_overlap,
+        compute_unit_limit,
+        loaded_accounts_data_size_limit,
+        confirmation_timeout_seconds,
+        attempt_backoff_seconds
+    );
+    Ok(())
 }
 
 #[cfg(test)]
