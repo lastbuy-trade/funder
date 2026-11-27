@@ -118,7 +118,10 @@ async fn check(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::load(&options.config, options.log.as_deref())?;
     let payer =
         solana_keypair::read_keypair_file(&config.keypair_path).map_err(|_| CheckError::Keypair)?;
-    let rpc = solana_rpc_client::nonblocking::rpc_client::RpcClient::new(config.rpc_url.clone());
+    let rpc = solana_rpc_client::nonblocking::rpc_client::RpcClient::new_with_commitment(
+        config.rpc_url.clone(),
+        solana_commitment_config::CommitmentConfig::confirmed(),
+    );
     let genesis = tokio::time::timeout(CHECK_TIMEOUT, rpc.get_genesis_hash())
         .await
         .map_err(|_| CheckError::Rpc)?
@@ -130,8 +133,8 @@ async fn check(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     if !program.executable {
         return Err(CheckError::Program.into());
     }
-    let global = lastbuy_sdk::pda::derive_global_config().0;
-    let account = tokio::time::timeout(CHECK_TIMEOUT, rpc.get_account(&global))
+    let global_address = lastbuy_sdk::pda::derive_global_config().0;
+    let account = tokio::time::timeout(CHECK_TIMEOUT, rpc.get_account(&global_address))
         .await
         .map_err(|_| CheckError::Global)?
         .map_err(|_| CheckError::Global)?;
@@ -142,11 +145,14 @@ async fn check(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         .data
         .split_at_checked(lastbuy_sdk::ANCHOR_DISCRIMINATOR_SIZE)
         .ok_or(CheckError::Global)?;
-    if discriminator != lastbuy_sdk::bonding_curve::GLOBAL_CONFIG_DISCRIMINATOR
-        || lastbuy_sdk::bonding_curve::GlobalConfig::try_from_slice(config_data).is_err()
-    {
+    if discriminator != lastbuy_sdk::bonding_curve::GLOBAL_CONFIG_DISCRIMINATOR {
         return Err(CheckError::Global.into());
     }
+    let global = lastbuy_sdk::bonding_curve::GlobalConfig::try_from_slice(config_data)
+        .map_err(|_| CheckError::Global)?;
+
+    let budget_result = check_funding_budget(&config, &rpc, &payer, &genesis, &global).await;
+    println!("RPC genesis: {genesis}; payer: {}", payer.pubkey());
     let builder =
         yellowstone_grpc_client::GeyserGrpcClient::build_from_shared(config.grpc_url.clone())
             .and_then(|b| {
@@ -158,15 +164,93 @@ async fn check(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             })
             .and_then(|b| {
                 b.tls_config(yellowstone_grpc_client::ClientTlsConfig::new().with_enabled_roots())
-            })
-            .map_err(|_| CheckError::Grpc)?;
-    tokio::time::timeout(CHECK_TIMEOUT, builder.connect())
-        .await
-        .map_err(|_| CheckError::Grpc)?
-        .map_err(|_| CheckError::Grpc)?;
-    println!("RPC genesis: {genesis}; payer: {}", payer.pubkey());
-    println!("RPC program, GlobalConfig owner, and gRPC connection checked; no state was changed.");
-    Ok(())
+            });
+    let grpc_result = match builder {
+        Ok(builder) => match tokio::time::timeout(CHECK_TIMEOUT, builder.connect()).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(CheckError::Grpc),
+        },
+        Err(_) => Err(CheckError::Grpc),
+    };
+    match (budget_result, grpc_result) {
+        (Ok(()), Ok(())) => {
+            println!("Yellowstone gRPC connection checked.");
+            println!(
+                "RPC program, GlobalConfig owner, gRPC, and funding budget checked; no state was changed."
+            );
+            Ok(())
+        }
+        (Err(error), Ok(())) => {
+            println!("Yellowstone gRPC connection checked.");
+            Err(error.into())
+        }
+        (Ok(()), Err(error)) => Err(error.into()),
+        (Err(budget), Err(grpc)) => Err(format!("{budget}; {grpc}").into()),
+    }
+}
+
+async fn check_funding_budget(
+    config: &Config,
+    rpc: &solana_rpc_client::nonblocking::rpc_client::RpcClient,
+    payer: &solana_keypair::Keypair,
+    genesis: &solana_hash::Hash,
+    global: &lastbuy_sdk::bonding_curve::GlobalConfig,
+) -> Result<(), CheckError> {
+    let spent = ledger::read_funding_spent(
+        &config.state_dir,
+        &genesis.to_string(),
+        &payer.pubkey().to_string(),
+    )
+    .map_err(|error| {
+        CheckError::Budget(format!(
+            "readiness is unknown; limit {} lamports, spend and remaining unknown, estimated next funding not checked; ledger diagnostic: {error}",
+            config.funding_budget_lamports
+        ))
+    })?;
+    let quote = tokio::time::timeout(
+        CHECK_TIMEOUT,
+        funder::runtime::estimate_funding_cost(config, rpc, payer.pubkey(), global),
+    )
+    .await;
+    let (next_cost, quote_issue) = match quote {
+        Ok(Ok(cost)) => (Some(cost), None),
+        Ok(Err(error)) => (None, Some(format!("RPC quote diagnostic: {error}"))),
+        Err(_) => (None, Some("RPC quote timed out".to_owned())),
+    };
+    let insufficient = funder::runtime::funding_budget_insufficient(
+        config.funding_budget_lamports,
+        spent,
+        next_cost,
+    );
+    let remaining = config.funding_budget_lamports.saturating_sub(spent);
+    let next = next_cost.map_or_else(|| "unknown".to_owned(), |cost| format!("{cost} lamports"));
+    let readiness = if insufficient {
+        "insufficient"
+    } else if next_cost.is_some() {
+        "ready"
+    } else {
+        "unknown"
+    };
+    println!(
+        "Funding budget: limit {} lamports; finalized spend {} lamports; remaining {} lamports; estimated next funding {}; readiness: {}{}.",
+        config.funding_budget_lamports,
+        spent,
+        remaining,
+        next,
+        readiness,
+        quote_issue.map_or_else(String::new, |issue| format!(" ({issue})")),
+    );
+    if insufficient {
+        Err(CheckError::Budget(
+            "configured funding budget cannot cover one further funding transaction".into(),
+        ))
+    } else if next_cost.is_none() {
+        Err(CheckError::Budget(
+            "funding budget readiness is unknown".into(),
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn init_config() -> Result<(), Box<dyn std::error::Error>> {
@@ -210,6 +294,8 @@ enum CheckError {
     Global,
     #[error("Yellowstone gRPC connection failed")]
     Grpc,
+    #[error("funding budget check failed: {0}")]
+    Budget(String),
 }
 fn format_sol(lamports: i128) -> String {
     let amount = lamports.unsigned_abs();

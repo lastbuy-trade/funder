@@ -35,7 +35,7 @@ The default state directory is `~/.local/state/lastbuy-funder`. Keep it persiste
 
 ## Commands
 
-- `funder check` validates the keypair, RPC, LastBuy program, GlobalConfig, and Yellowstone connection. It submits no transactions.
+- `funder check` validates the keypair, RPC, LastBuy program, GlobalConfig, Yellowstone connection, and whether the configured budget can cover one more funding transaction. It reads finalized funding spend from the ledger without changing it and submits no transactions.
 - `funder run` watches for eligible curves and funds them. It needs RPC and Yellowstone gRPC.
 - `funder claim-rewards` makes one claim pass over curves recorded as funded. It needs RPC and can be run again later. Stop `run` before using it.
 - `funder profit` reads the local ledger and reports finalized claim net, excluding funding costs, failed claims, and token value. It also lists unresolved attempts and works offline.

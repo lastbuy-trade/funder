@@ -19,7 +19,7 @@ pub struct Cli {
 pub enum Command {
     #[command(about = "Run the migration funder")]
     Run(Options),
-    #[command(about = "Check key, RPC, program, GlobalConfig, and gRPC connectivity")]
+    #[command(about = "Check key, RPC, program, GlobalConfig, gRPC, and funding budget readiness")]
     Check(Options),
     #[command(about = "Claim rewards for funded curves")]
     ClaimRewards(Options),

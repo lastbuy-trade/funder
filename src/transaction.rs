@@ -147,6 +147,23 @@ pub fn sign_v1(
     recent_blockhash: solana_hash::Hash,
     policy: ResourcePolicy,
 ) -> Result<VersionedTransaction, BuildError> {
+    let message = compile_v1_message(payer.pubkey(), instructions, recent_blockhash, policy)?;
+    let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[payer])
+        .map_err(BuildError::Sign)?;
+    let signed_size = wincode::serialized_size(&tx).map_err(BuildError::Serialization)?;
+    if signed_size > solana_message::v1::MAX_TRANSACTION_SIZE as u64 {
+        return Err(BuildError::TransactionTooLarge);
+    }
+    Ok(tx)
+}
+
+/// Compile a v1 message with the same resource settings used by signed fund transactions.
+pub(crate) fn compile_v1_message(
+    payer: Pubkey,
+    instructions: &[Instruction],
+    recent_blockhash: solana_hash::Hash,
+    policy: ResourcePolicy,
+) -> Result<solana_message::v1::Message, BuildError> {
     if policy.compute_unit_limit == 0
         || policy.loaded_accounts_data_size_limit == 0
         || policy.priority_fee_lamports > policy.max_priority_fee_lamports
@@ -157,16 +174,8 @@ pub fn sign_v1(
         .with_compute_unit_limit(policy.compute_unit_limit)
         .with_loaded_accounts_data_size_limit(policy.loaded_accounts_data_size_limit)
         .with_priority_fee(policy.priority_fee_lamports);
-    let message =
-        Message::try_compile_with_config(&payer.pubkey(), instructions, recent_blockhash, config)
-            .map_err(BuildError::Compile)?;
-    let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[payer])
-        .map_err(BuildError::Sign)?;
-    let signed_size = wincode::serialized_size(&tx).map_err(BuildError::Serialization)?;
-    if signed_size > solana_message::v1::MAX_TRANSACTION_SIZE as u64 {
-        return Err(BuildError::TransactionTooLarge);
-    }
-    Ok(tx)
+    Message::try_compile_with_config(&payer, instructions, recent_blockhash, config)
+        .map_err(BuildError::Compile)
 }
 
 #[cfg(test)]

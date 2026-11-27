@@ -19,6 +19,8 @@ pub enum LedgerError {
     Json(#[from] serde_json::Error),
     #[error("invalid ledger header")]
     Header,
+    #[error("ledger has an incomplete trailing record")]
+    Incomplete,
     #[error("ledger identity mismatch")]
     Identity,
     #[error("invalid journal transition")]
@@ -398,6 +400,26 @@ pub fn read_summary(dir: &Path) -> Result<Summary, LedgerError> {
         claim_delta_lamports: r.totals.claim_delta_lamports,
         pending,
     })
+}
+/// Read finalized funding spend without opening the writer lock or repairing the ledger.
+/// A missing ledger is a new ledger and therefore has no recorded spend.
+pub fn read_funding_spent(dir: &Path, genesis: &str, payer: &str) -> Result<u64, LedgerError> {
+    let mut file = match File::open(dir.join(DATA)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let (replay, _, tail) = replay_file(&mut file)?;
+    if replay.last_sequence == 0 {
+        return Err(LedgerError::Header);
+    }
+    if !tail.is_empty() {
+        return Err(LedgerError::Incomplete);
+    }
+    if replay.genesis_hash != genesis || replay.payer != payer {
+        return Err(LedgerError::Identity);
+    }
+    Ok(replay.successful_funding_spent_lamports())
 }
 pub fn reset(dir: &Path) -> Result<bool, LedgerError> {
     match fs::metadata(dir) {

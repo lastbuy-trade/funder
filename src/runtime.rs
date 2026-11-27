@@ -6,7 +6,9 @@ use crate::{
     monitor::{self, ConnectionState, MonitorEvent},
     reconcile::{self, FailureClass, ScanError, Snapshot},
     submission::{self, RecoveryResult, SubmissionError},
-    transaction::{ResourcePolicy, claim_instruction, funding_instruction, sign_v1},
+    transaction::{
+        ResourcePolicy, claim_instruction, compile_v1_message, funding_instruction, sign_v1,
+    },
 };
 use borsh::BorshDeserialize;
 use lastbuy_sdk::bonding_curve::CurveState;
@@ -546,6 +548,8 @@ fn spawn_scan(
 pub enum RuntimeError {
     #[error("funding budget exhausted or insufficient for the next eligible curve")]
     BudgetExhausted,
+    #[error("could not obtain a reliable funding cost quote")]
+    QuoteUnavailable,
     #[error(
         "funding_budget_lamports must be a positive value for `funder run`; set it in funder.toml or FUNDER_FUNDING_BUDGET_LAMPORTS"
     )]
@@ -621,6 +625,22 @@ pub async fn run(config: Config) -> Result<(), RuntimeError> {
     if unresolved > 0 {
         log::info!("recovering {unresolved} unresolved ledger attempt(s) before funding");
     }
+    let mut retransmitted = HashMap::<String, usize>::new();
+    let recovered_funds =
+        recover_all(&config, &rpc, &mut ledger, &payer, &mut retransmitted).await?;
+    let cannot_fund = check_budget_after_funding(
+        &config,
+        &rpc,
+        &ledger,
+        recovered_funds.as_deref(),
+        payer.pubkey(),
+        true,
+    )
+    .await;
+    if cannot_fund {
+        log_budget_stop(&ledger, &config);
+        return Ok(());
+    }
     let (tx, events) = tokio::sync::mpsc::channel(config.monitor_queue_capacity.max(1));
     let (connected, connection) = tokio::sync::watch::channel(ConnectionState::default());
     let reconcile_needed = Arc::new(AtomicBool::new(true));
@@ -641,24 +661,6 @@ pub async fn run(config: Config) -> Result<(), RuntimeError> {
         replay_cursor.clone(),
         force_live_generation.clone(),
     ));
-    let mut retransmitted = HashMap::<String, usize>::new();
-    let recovered_funds =
-        match recover_all(&config, &rpc, &mut ledger, &payer, &mut retransmitted).await {
-            Ok(signatures) => signatures,
-            Err(error) => {
-                monitor.abort();
-                let _ = monitor.await;
-                return Err(error);
-            }
-        };
-    let cannot_fund =
-        check_budget_after_funding(&config, &rpc, &ledger, recovered_funds.as_deref()).await;
-    if cannot_fund {
-        log_budget_stop(&ledger, &config);
-        monitor.abort();
-        let _ = monitor.await;
-        return Ok(());
-    }
     let scan_period = config.scan_interval().max(MIN_SCAN_PERIOD);
     let recovery_period = config.attempt_backoff().max(MIN_RECOVERY_PERIOD);
     let mut scan_interval = tokio::time::interval_at(Instant::now() + scan_period, scan_period);
@@ -735,7 +737,7 @@ impl RuntimeContext<'_> {
                         Ok(signatures) => signatures,
                         Err(error) => break Err(error),
                     };
-                    let cannot_fund = check_budget_after_funding(config, &rpc, &state.ledger, recovered_funds.as_deref()).await;
+                    let cannot_fund = check_budget_after_funding(config, &rpc, &state.ledger, recovered_funds.as_deref(), payer.pubkey(), false).await;
                     let unresolved_funds_after = state.ledger.replay.unresolved_attempts()
                         .filter(|attempt| attempt.operation == Operation::Fund).count();
                     if unresolved_funds_before > 0 && unresolved_funds_after == 0 {
@@ -910,7 +912,16 @@ async fn fund_candidate(
     } else {
         None
     };
-    if check_budget_after_funding(config, rpc, ledger, newly_funded_signature).await {
+    if check_budget_after_funding(
+        config,
+        rpc,
+        ledger,
+        newly_funded_signature,
+        payer.pubkey(),
+        false,
+    )
+    .await
+    {
         return Err(RuntimeError::BudgetExhausted);
     }
     attempted_recent.insert(key_string, Instant::now());
@@ -924,85 +935,130 @@ async fn check_budget_after_funding(
     rpc: &RpcClient,
     ledger: &Ledger,
     signature: Option<&str>,
+    payer: Pubkey,
+    quote_without_signature: bool,
 ) -> bool {
     let spent = ledger.replay.successful_funding_spent_lamports();
     if spent >= config.funding_budget_lamports {
         return true;
     }
-    let Some(signature) = signature else {
-        return false;
-    };
-    let Some(attempt) = ledger.replay.attempts.get(signature) else {
-        return false;
-    };
-    let Some(funded) = ledger
-        .replay
-        .funded
-        .get(&attempt.curve)
-        .filter(|item| item.signature == signature)
-    else {
-        return false;
-    };
-    let Ok(tx): Result<VersionedTransaction, _> = wincode::deserialize_exact(&attempt.signed_bytes)
-    else {
-        return false;
-    };
-    let quote = tokio::time::timeout(config.confirmation_timeout(), async {
-        let response = rpc
-            .get_ui_account_with_config(
-                &lastbuy_sdk::pda::derive_global_config().0,
-                RpcAccountInfoConfig {
-                    commitment: Some(CommitmentConfig::confirmed()),
-                    encoding: Some(UiAccountEncoding::Base64),
-                    min_context_slot: Some(funded.slot),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        if response.context.slot < funded.slot {
-            return Err(RuntimeError::InvalidData);
-        }
-        let account = response
-            .value
-            .and_then(|account| account.to_account())
-            .ok_or(RuntimeError::InvalidData)?;
-        let global = decode_global_config(&account.owner, &account.data)?;
-        if global.admin.is_fund_migration_disabled
-            || global.raydium.raydium_cpmm_migration_coverage_sol == 0
-        {
-            return Err(RuntimeError::InvalidData);
-        }
-        let (blockhash, _) = rpc
-            .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
-            .await?;
-        let VersionedMessage::V1(mut message) = tx.message else {
-            return Err(RuntimeError::InvalidData);
-        };
-        let policy = ResourcePolicy {
-            compute_unit_limit: config.compute_unit_limit,
-            loaded_accounts_data_size_limit: config.loaded_accounts_data_size_limit,
-            priority_fee_lamports: config.priority_fee_lamports,
-            max_priority_fee_lamports: config.max_priority_fee_lamports,
-        };
-        message.lifetime_specifier = blockhash;
-        message.config = solana_message::v1::TransactionConfig::empty()
-            .with_compute_unit_limit(policy.compute_unit_limit)
-            .with_loaded_accounts_data_size_limit(policy.loaded_accounts_data_size_limit)
-            .with_priority_fee(policy.priority_fee_lamports);
-        let fee = rpc.get_fee_for_message(&message).await?;
-        if fee < config.priority_fee_lamports || fee > config.max_total_fee_lamports {
-            return Err(RuntimeError::InvalidData);
-        }
-        Ok::<_, RuntimeError>((global, fee))
+    if signature.is_none() && !quote_without_signature {
+        return funding_budget_insufficient(config.funding_budget_lamports, spent, None);
+    }
+    let min_slot = signature.and_then(|signature| {
+        ledger
+            .replay
+            .attempts
+            .get(signature)
+            .and_then(|attempt| ledger.replay.funded.get(&attempt.curve))
+            .filter(|funded| funded.signature == signature)
+            .map(|funded| funded.slot)
+    });
+    if signature.is_some() && min_slot.is_none() {
+        return funding_budget_insufficient(config.funding_budget_lamports, spent, None);
+    }
+    let next_cost = tokio::time::timeout(config.confirmation_timeout(), async {
+        let global = fetch_global_config(rpc, min_slot).await?;
+        estimate_funding_cost(config, rpc, payer, &global).await
     })
-    .await;
-    let Ok(Ok((global, fee))) = quote else {
-        return false;
+    .await
+    .ok()
+    .and_then(Result::ok);
+    funding_budget_insufficient(config.funding_budget_lamports, spent, next_cost)
+}
+
+/// Return the configured migration coverage plus the RPC fee for a representative fund v1 message.
+pub async fn estimate_funding_cost(
+    config: &Config,
+    rpc: &RpcClient,
+    payer: Pubkey,
+    global: &lastbuy_sdk::bonding_curve::GlobalConfig,
+) -> Result<u128, RuntimeError> {
+    if global.admin.is_fund_migration_disabled
+        || global.raydium.raydium_cpmm_migration_coverage_sol == 0
+    {
+        return Err(RuntimeError::QuoteUnavailable);
+    }
+    let (blockhash, _) = rpc
+        .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
+        .await
+        .map_err(|_| RuntimeError::QuoteUnavailable)?;
+    let mint = Pubkey::new_unique();
+    let instruction = lastbuy_sdk::instructions::FundMigrationInstruction::new(
+        lastbuy_sdk::instructions::FundMigrationInstructionCtx { user: payer, mint },
+    );
+    let policy = ResourcePolicy {
+        compute_unit_limit: config.compute_unit_limit,
+        loaded_accounts_data_size_limit: config.loaded_accounts_data_size_limit,
+        priority_fee_lamports: config.priority_fee_lamports,
+        max_priority_fee_lamports: config.max_priority_fee_lamports,
     };
-    let coverage = global.raydium.raydium_cpmm_migration_coverage_sol;
-    coverage
-        .checked_add(fee)
-        .is_none_or(|cost| cost > config.funding_budget_lamports - spent)
+    let message = compile_v1_message(payer, &[instruction], blockhash, policy)
+        .map_err(|_| RuntimeError::QuoteUnavailable)?;
+    let fee = rpc
+        .get_fee_for_message(&message)
+        .await
+        .map_err(|_| RuntimeError::QuoteUnavailable)?;
+    if !funding_fee_is_valid(config, fee) {
+        return Err(RuntimeError::QuoteUnavailable);
+    }
+    Ok(funding_cost(
+        global.raydium.raydium_cpmm_migration_coverage_sol,
+        fee,
+    ))
+}
+
+async fn fetch_global_config(
+    rpc: &RpcClient,
+    min_context_slot: Option<u64>,
+) -> Result<lastbuy_sdk::bonding_curve::GlobalConfig, RuntimeError> {
+    let response = rpc
+        .get_ui_account_with_config(
+            &lastbuy_sdk::pda::derive_global_config().0,
+            RpcAccountInfoConfig {
+                commitment: Some(CommitmentConfig::confirmed()),
+                encoding: Some(UiAccountEncoding::Base64),
+                min_context_slot,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|_| RuntimeError::QuoteUnavailable)?;
+    if min_context_slot.is_some_and(|slot| response.context.slot < slot) {
+        return Err(RuntimeError::QuoteUnavailable);
+    }
+    let account = response
+        .value
+        .and_then(|account| account.to_account())
+        .ok_or(RuntimeError::QuoteUnavailable)?;
+    let global = decode_global_config(&account.owner, &account.data)
+        .map_err(|_| RuntimeError::QuoteUnavailable)?;
+    if global.admin.is_fund_migration_disabled
+        || global.raydium.raydium_cpmm_migration_coverage_sol == 0
+    {
+        return Err(RuntimeError::QuoteUnavailable);
+    }
+    Ok(global)
+}
+
+fn funding_cost(coverage_lamports: u64, fee_lamports: u64) -> u128 {
+    u128::from(coverage_lamports) + u128::from(fee_lamports)
+}
+
+fn funding_fee_is_valid(config: &Config, fee_lamports: u64) -> bool {
+    fee_lamports >= config.priority_fee_lamports && fee_lamports <= config.max_total_fee_lamports
+}
+
+/// Whether the next transaction cannot fit within the remaining funding budget.
+pub fn funding_budget_insufficient(
+    limit_lamports: u64,
+    spent_lamports: u64,
+    next_cost_lamports: Option<u128>,
+) -> bool {
+    if spent_lamports >= limit_lamports {
+        return true;
+    }
+    next_cost_lamports.is_some_and(|cost| cost > u128::from(limit_lamports - spent_lamports))
 }
 
 async fn recover_all(
@@ -1400,14 +1456,14 @@ async fn preflight_funding(
     )
     .await
     .map_err(|_| RuntimeError::Timeout)??;
-    let fee_cap = config.max_total_fee_lamports;
-    if fee < config.priority_fee_lamports || fee > fee_cap {
+    if !funding_fee_is_valid(config, fee) {
         return Err(RuntimeError::InvalidData);
     }
-    if coverage_lamports
-        .checked_add(fee)
-        .is_none_or(|cost| cost > budget_remaining)
-    {
+    if funding_budget_insufficient(
+        budget_remaining,
+        0,
+        Some(funding_cost(coverage_lamports, fee)),
+    ) {
         return Err(RuntimeError::BudgetExhausted);
     }
     let result = tokio::time::timeout(
