@@ -48,6 +48,7 @@ pub async fn submit_initial(
     persist_attempt(ledger, attempt.clone())?;
     persist_send_intent(ledger, &attempt.signature)?;
     send_exact(rpc, &attempt, timeout).await?;
+    log::info!("{} submitted; curve={} mint={} signature={}", attempt.operation, attempt.curve, attempt.mint, attempt.signature);
     Ok(RecoveryResult::Sent)
 }
 
@@ -158,6 +159,15 @@ pub async fn recover_attempt(
                 evidence: "finalized signed transaction and complete metadata".into(),
             },
         })?;
+        if ev.success {
+            if attempt.operation == Operation::Claim {
+                log::info!("claim finalized successfully; curve={} mint={} signature={} net_delta_lamports={}", attempt.curve, attempt.mint, attempt.signature, ev.delta_lamports);
+            } else {
+                log::info!("{} finalized successfully; curve={} mint={} signature={}", attempt.operation, attempt.curve, attempt.mint, attempt.signature);
+            }
+        } else {
+            log::warn!("{} finalized with on-chain failure; curve={} mint={} signature={}", attempt.operation, attempt.curve, attempt.mint, attempt.signature);
+        }
         return Ok(RecoveryResult::Settled);
     }
 
@@ -209,6 +219,7 @@ pub async fn recover_attempt(
         return Ok(RecoveryResult::Pending);
     }
     send_exact(rpc, &attempt, timeout).await?;
+    log::info!("{} same-signed transaction resent; curve={} mint={} signature={}", attempt.operation, attempt.curve, attempt.mint, attempt.signature);
     Ok(RecoveryResult::Sent)
 }
 
