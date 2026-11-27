@@ -1,4 +1,4 @@
-use crate::chain::{CURVE_STATUS_OFFSET, GRADUATED_STATUS_TAG};
+use crate::chain::{CURVE_STATUS_OFFSET, GRADUATED_STATUS_TAG, MIGRATION_FUNDER_OFFSET};
 use solana_commitment_config::CommitmentConfig;
 use solana_pubkey::Pubkey;
 use solana_rpc_client_types::config::{
@@ -201,7 +201,7 @@ pub enum ScanError {
     Data,
     #[error("reconciliation returned an invalid curve: {0}")]
     Curve(#[from] crate::chain::CurveError),
-    #[error("reconciliation returned a curve outside its status filter")]
+    #[error("reconciliation returned a curve outside its eligibility filters")]
     Status,
 }
 
@@ -223,6 +223,10 @@ fn scan_config(status: u8, min_context_slot: Option<u64>) -> RpcProgramAccountsC
                 CURVE_STATUS_OFFSET as usize,
                 &[status],
             )),
+            RpcFilterType::Memcmp(Memcmp::new_base58_encoded(
+                MIGRATION_FUNDER_OFFSET as usize,
+                &Pubkey::default().to_bytes(),
+            )),
         ]),
         account_config: RpcAccountInfoConfig {
             encoding: Some(UiAccountEncoding::Base64),
@@ -240,7 +244,7 @@ fn scan_params(status: u8, min_context_slot: Option<u64>) -> serde_json::Value {
     serde_json::json!([PROGRAM_ID.to_string(), config])
 }
 
-/// Context-bearing confirmed scan of graduated curves. All accounts are validated before a
+/// Context-bearing confirmed scan of unfunded graduated curves. All accounts are validated before a
 /// snapshot is returned; callers must treat any error as degraded discovery and retry.
 pub async fn scan(
     client: &RpcClient,
@@ -275,6 +279,9 @@ async fn scan_status(
         let data = item.account.data.decode().ok_or(ScanError::Data)?;
         let curve = crate::chain::decode_curve(&key, &owner, &data)?;
         if status != GRADUATED_STATUS_TAG || curve.status != CurveStatus::Graduated {
+            return Err(ScanError::Status);
+        }
+        if !crate::chain::fundable(&curve) {
             return Err(ScanError::Status);
         }
         accounts.push((key, curve));
