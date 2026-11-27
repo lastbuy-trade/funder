@@ -1,3 +1,5 @@
+use crate::ledger::Operation;
+use crate::transaction::matches_application_instruction;
 use lastbuy_sdk::pda::derive_curve;
 use serde::{Deserialize, Serialize};
 use solana_message::VersionedMessage;
@@ -29,7 +31,7 @@ pub fn verify_finalized_transaction(
     payer: &solana_pubkey::Pubkey,
     curve: &solana_pubkey::Pubkey,
     mint: &solana_pubkey::Pubkey,
-    operation: crate::ledger::Operation,
+    operation: Operation,
 ) -> Result<SettlementEvidence, AccountingError> {
     if !matches!(tx.message, VersionedMessage::V1(_))
         || tx.verify_and_hash_message().is_err()
@@ -39,7 +41,7 @@ pub fn verify_finalized_transaction(
         return Err(AccountingError::InvalidEvidence);
     }
     let keys = tx.message.static_account_keys();
-    if !crate::transaction::matches_application_instruction(tx, payer, curve, mint, operation) {
+    if !matches_application_instruction(tx, payer, curve, mint, operation) {
         return Err(AccountingError::InvalidEvidence);
     }
     let pre = &meta.pre_balances;
@@ -57,7 +59,7 @@ pub fn verify_finalized_transaction(
     let payer_post = *post
         .get(payer_index)
         .ok_or(AccountingError::InvalidEvidence)?;
-    let (curve_pre, curve_post) = if operation == crate::ledger::Operation::Fund {
+    let (curve_pre, curve_post) = if operation == Operation::Fund {
         let i = keys
             .iter()
             .position(|key| key == curve)
@@ -69,7 +71,7 @@ pub fn verify_finalized_transaction(
     } else {
         (None, None)
     };
-    if operation == crate::ledger::Operation::Fund
+    if operation == Operation::Fund
         && meta.err.is_none()
         && curve_post
             .zip(curve_pre)

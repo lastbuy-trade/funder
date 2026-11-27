@@ -1,5 +1,8 @@
 //! Durable submission boundaries shared by funding and claim workflows.
-use crate::ledger::{Attempt, Ledger, LedgerError, Operation, Record};
+use crate::{
+    accounting::verify_finalized_transaction,
+    ledger::{Attempt, Ledger, LedgerError, Operation, Record, Settlement},
+};
 use solana_commitment_config::CommitmentConfig;
 use solana_message::VersionedMessage;
 use solana_rpc_client::{
@@ -169,17 +172,10 @@ fn settle_finalized(
     {
         return Err(SubmissionError::FinalizedEvidence);
     }
-    let ev = crate::accounting::verify_finalized_transaction(
-        &tx,
-        meta,
-        &payer,
-        &curve,
-        &mint,
-        attempt.operation,
-    )
-    .map_err(|_| SubmissionError::FinalizedEvidence)?;
+    let ev = verify_finalized_transaction(&tx, meta, &payer, &curve, &mint, attempt.operation)
+        .map_err(|_| SubmissionError::FinalizedEvidence)?;
     ledger.append(Record::Finalized {
-        settlement: crate::ledger::Settlement {
+        settlement: Settlement {
             signature: attempt.signature.clone(),
             slot: response.slot,
             success: ev.success,

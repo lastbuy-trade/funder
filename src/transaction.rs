@@ -1,3 +1,4 @@
+use crate::ledger::Operation;
 use lastbuy_sdk::{
     accounts::GlobalConfig,
     bonding_curve::{CurveState, CurveStatus, derive_curve},
@@ -27,16 +28,16 @@ pub(crate) fn matches_application_instruction(
     payer: &Pubkey,
     curve: &Pubkey,
     mint: &Pubkey,
-    operation: crate::ledger::Operation,
+    operation: Operation,
 ) -> bool {
     let keys = tx.message.static_account_keys();
     let (discriminator, curve_index, mint_index) = match operation {
-        crate::ledger::Operation::Fund => (
+        Operation::Fund => (
             lastbuy_sdk::FUND_MIGRATION_DISCRIMINATOR.as_slice(),
             FUND_CURVE_ACCOUNT_INDEX,
             FUND_MINT_ACCOUNT_INDEX,
         ),
-        crate::ledger::Operation::Claim => (
+        Operation::Claim => (
             lastbuy_sdk::CLAIM_CREATOR_FEE_DISCRIMINATOR.as_slice(),
             CLAIM_CURVE_ACCOUNT_INDEX,
             CLAIM_MINT_ACCOUNT_INDEX,
