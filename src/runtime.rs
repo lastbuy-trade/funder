@@ -427,6 +427,14 @@ fn retry_not_before(config: &Config, failures: u32) -> Instant {
             .min(config.retry_max_backoff())
 }
 
+fn log_budget_stop(ledger: &Ledger, config: &Config) {
+    log::info!(
+        "funding budget stop; spent_lamports={} limit_lamports={}",
+        ledger.replay.successful_funding_spent_lamports(),
+        config.funding_budget_lamports
+    );
+}
+
 fn needs_rebase_fence(generation: u64, fence_generation: u64, last_slot: u64) -> bool {
     generation > 1 && fence_generation < generation && last_slot > 0
 }
@@ -535,6 +543,12 @@ fn spawn_scan(
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("funding budget exhausted or insufficient for the next eligible curve")]
+    BudgetExhausted,
+    #[error(
+        "funding_budget_lamports must be a positive value for `funder run`; set it in funder.toml or FUNDER_FUNDING_BUDGET_LAMPORTS"
+    )]
+    MissingFundingBudget,
     #[error("could not read configured keypair")]
     Keypair,
     #[error("RPC request timed out")]
@@ -591,9 +605,16 @@ async fn verify_genesis(
 
 /// Start Yellowstone monitoring and reconcile graduated candidates from confirmed RPC snapshots.
 pub async fn run(config: Config) -> Result<(), RuntimeError> {
+    if config.funding_budget_lamports == 0 {
+        return Err(RuntimeError::MissingFundingBudget);
+    }
     log::info!("funder run starting; opening payer, RPC, and ledger");
     let payer = open_keypair(&config)?;
     let (rpc, ledger_genesis, mut ledger) = open_ledger(&config, &payer).await?;
+    if ledger.replay.successful_funding_spent_lamports() >= config.funding_budget_lamports {
+        log_budget_stop(&ledger, &config);
+        return Ok(());
+    }
     let rpc = Arc::new(rpc);
     let unresolved = ledger.replay.unresolved_attempts().count();
     if unresolved > 0 {
@@ -624,6 +645,12 @@ pub async fn run(config: Config) -> Result<(), RuntimeError> {
         monitor.abort();
         let _ = monitor.await;
         return Err(error);
+    }
+    if ledger.replay.successful_funding_spent_lamports() >= config.funding_budget_lamports {
+        log_budget_stop(&ledger, &config);
+        monitor.abort();
+        let _ = monitor.await;
+        return Ok(());
     }
     let scan_period = config.scan_interval().max(MIN_SCAN_PERIOD);
     let recovery_period = config.attempt_backoff().max(MIN_RECOVERY_PERIOD);
@@ -688,6 +715,8 @@ impl RuntimeContext<'_> {
                 _ = state.scan_interval.tick() => { reconcile_needed.store(true, Ordering::Release); }
                 _ = tokio::time::sleep_until(state.scan_not_before), if state.scan_task.is_none() && reconcile_needed.load(Ordering::Acquire) => {}
                 _ = state.recovery_interval.tick() => {
+                    let unresolved_funds_before = state.ledger.replay.unresolved_attempts()
+                        .filter(|attempt| attempt.operation == Operation::Fund).count();
                     if state.ledger.replay.unresolved_attempts().next().is_some() {
                         match verify_genesis(&rpc, &ledger_genesis, config.confirmation_timeout()).await {
                             Ok(()) => state.identity_verified = true,
@@ -697,6 +726,15 @@ impl RuntimeContext<'_> {
                     }
                     if let Err(error) = recover_all(&config, &rpc, &mut state.ledger, &payer, &mut state.retransmitted).await {
                         break Err(error);
+                    }
+                    let unresolved_funds_after = state.ledger.replay.unresolved_attempts()
+                        .filter(|attempt| attempt.operation == Operation::Fund).count();
+                    if unresolved_funds_before > 0 && unresolved_funds_after == 0 {
+                        reconcile_needed.store(true, Ordering::Release);
+                    }
+                    if state.ledger.replay.successful_funding_spent_lamports() >= config.funding_budget_lamports {
+                        log_budget_stop(&state.ledger, config);
+                        break Ok(());
                     }
                 }
                 changed = connection.changed() => {
@@ -716,6 +754,10 @@ impl RuntimeContext<'_> {
                     ).await {
                         Ok(LoopAction::Continue) => continue,
                         Ok(LoopAction::Proceed) => {}
+                        Err(RuntimeError::BudgetExhausted) => {
+                            log_budget_stop(&state.ledger, config);
+                            break 'runtime Ok(());
+                        }
                         Err(error) => break 'runtime Err(error),
                     },
                     None => break Err(RuntimeError::InvalidData),
@@ -728,6 +770,10 @@ impl RuntimeContext<'_> {
                         ).await {
                             Ok(LoopAction::Continue) => continue,
                             Ok(LoopAction::Proceed) => {}
+                            Err(RuntimeError::BudgetExhausted) => {
+                                log_budget_stop(&state.ledger, config);
+                                break 'runtime Ok(());
+                            }
                             Err(error) => break 'runtime Err(error),
                         },
                         Some(Ok(Err(failure))) => match state.handle_scan_failure(
@@ -819,6 +865,8 @@ async fn fund_candidate(
     min_context_slot: u64,
     attempted_recent: &mut HashMap<String, Instant>,
 ) -> Result<(), RuntimeError> {
+    let budget = config.funding_budget_lamports;
+    let spent = ledger.replay.successful_funding_spent_lamports();
     let key_string = key.to_string();
     if !fundable(&state)
         || attempted_recent
@@ -827,11 +875,25 @@ async fn fund_candidate(
     {
         return Ok(());
     }
+    if spent >= budget {
+        return Err(RuntimeError::BudgetExhausted);
+    }
+    if ledger.replay.unresolved_attempts().any(|attempt| {
+        attempt.operation == Operation::Fund
+            && ledger.replay.send_intents.contains(&attempt.signature)
+    }) {
+        return Ok(());
+    }
     if let Err(error) = fund_one(config, rpc, payer, ledger, key, state, min_context_slot).await {
-        if let RuntimeError::Ledger(error) = error {
-            return Err(RuntimeError::Ledger(error));
+        match error {
+            RuntimeError::Ledger(error) => return Err(RuntimeError::Ledger(error)),
+            RuntimeError::BudgetExhausted => return Err(RuntimeError::BudgetExhausted),
+            _ => {}
         }
         log::warn!("curve={key} funding deferred");
+    }
+    if ledger.replay.successful_funding_spent_lamports() >= config.funding_budget_lamports {
+        return Err(RuntimeError::BudgetExhausted);
     }
     attempted_recent.insert(key_string, Instant::now());
     Ok(())
@@ -918,7 +980,18 @@ async fn recover_all(
                 .attempts
                 .get(&signature)
                 .ok_or(RuntimeError::InvalidData)?;
-            match preflight_retransmission(config, rpc, payer, attempt).await {
+            if attempt.operation == Operation::Fund
+                && !funding_retransmission_allowed(config, ledger)
+            {
+                log::warn!(
+                    "funding retransmission held by budget or unresolved funding; signature={signature}"
+                );
+                continue;
+            }
+            let budget_remaining = config
+                .funding_budget_lamports
+                .saturating_sub(ledger.replay.successful_funding_spent_lamports());
+            match preflight_retransmission(config, rpc, payer, attempt, budget_remaining).await {
                 Err(RuntimeError::Ledger(error)) => return Err(RuntimeError::Ledger(error)),
                 Err(_) => {
                     log::warn!("attempt policy recheck unavailable; signature={signature}");
@@ -953,11 +1026,28 @@ async fn recover_all(
     Ok(())
 }
 
+fn funding_retransmission_allowed(config: &Config, ledger: &Ledger) -> bool {
+    let unresolved_funds = ledger
+        .replay
+        .unresolved_attempts()
+        .filter(|pending| pending.operation == Operation::Fund)
+        .count();
+    if unresolved_funds > 1 || config.funding_budget_lamports == 0 {
+        return false;
+    }
+    let spent = ledger.replay.successful_funding_spent_lamports();
+    if spent >= config.funding_budget_lamports {
+        return false;
+    }
+    true
+}
+
 async fn preflight_retransmission(
     config: &Config,
     rpc: &RpcClient,
     payer: &Keypair,
     attempt: &Attempt,
+    funding_budget_remaining: u64,
 ) -> Result<bool, RuntimeError> {
     let tx: VersionedTransaction =
         wincode::deserialize_exact(&attempt.signed_bytes).map_err(|_| RuntimeError::InvalidData)?;
@@ -1000,6 +1090,7 @@ async fn preflight_retransmission(
                 curve,
                 global.raydium.raydium_cpmm_migration_coverage_sol,
                 accounts.context.slot,
+                funding_budget_remaining,
             )
             .await?;
         }
@@ -1026,6 +1117,11 @@ async fn fund_one(
     observed: CurveState,
     slot: u64,
 ) -> Result<(), RuntimeError> {
+    let budget = config.funding_budget_lamports;
+    let spent = ledger.replay.successful_funding_spent_lamports();
+    if spent >= budget {
+        return Err(RuntimeError::BudgetExhausted);
+    }
     let curve_id = curve.to_string();
     if ledger.replay.funded.contains_key(&curve_id) {
         return Ok(());
@@ -1099,6 +1195,7 @@ async fn fund_one(
         curve,
         global.raydium.raydium_cpmm_migration_coverage_sol,
         curve_response.context.slot,
+        budget - spent,
     )
     .await?;
     let signature = tx
@@ -1163,6 +1260,7 @@ async fn preflight_funding(
     curve: Pubkey,
     coverage_lamports: u64,
     min_slot: u64,
+    budget_remaining: u64,
 ) -> Result<(), RuntimeError> {
     let VersionedMessage::V1(message) = &tx.message else {
         return Err(RuntimeError::InvalidData);
@@ -1176,6 +1274,12 @@ async fn preflight_funding(
     let fee_cap = config.max_total_fee_lamports;
     if fee < config.priority_fee_lamports || fee > fee_cap {
         return Err(RuntimeError::InvalidData);
+    }
+    if coverage_lamports
+        .checked_add(fee)
+        .is_none_or(|cost| cost > budget_remaining)
+    {
+        return Err(RuntimeError::BudgetExhausted);
     }
     let result = tokio::time::timeout(
         config.confirmation_timeout(),

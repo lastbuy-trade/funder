@@ -162,8 +162,13 @@ pub struct Replay {
     pub settlements: BTreeMap<String, Settlement>,
     pub funded: BTreeMap<String, FundedRecord>,
     pub totals: Totals,
+    funding_spent_lamports: u64,
 }
 impl Replay {
+    pub fn successful_funding_spent_lamports(&self) -> u64 {
+        self.funding_spent_lamports
+    }
+
     pub fn unresolved_attempts(&self) -> impl Iterator<Item = &Attempt> {
         self.attempts.values().filter(|a| {
             !self.settlements.contains_key(&a.signature)
@@ -312,6 +317,9 @@ impl Replay {
                         && settlement.success
                         && settlement.curve_post > settlement.curve_pre
                     {
+                        self.funding_spent_lamports = self.funding_spent_lamports.saturating_add(
+                            settlement.payer_pre.saturating_sub(settlement.payer_post),
+                        );
                         self.funded.insert(
                             a.curve.clone(),
                             FundedRecord {

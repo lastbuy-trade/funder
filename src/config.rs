@@ -134,6 +134,7 @@ pub struct Config {
     pub confirmation_timeout_seconds: u64,
     pub attempt_backoff_seconds: u64,
     pub max_transaction_attempts: usize,
+    pub funding_budget_lamports: u64,
     #[serde(skip)]
     pub grpc_x_token: Option<String>,
 }
@@ -160,6 +161,7 @@ impl Default for Config {
             confirmation_timeout_seconds: 150,
             attempt_backoff_seconds: 10,
             max_transaction_attempts: 3,
+            funding_budget_lamports: 0,
             grpc_x_token: None,
         }
     }
@@ -293,6 +295,10 @@ impl Config {
             env_number(
                 "FUNDER_MAX_TRANSACTION_ATTEMPTS",
                 &mut config.max_transaction_attempts,
+            )?;
+            env_number(
+                "FUNDER_FUNDING_BUDGET_LAMPORTS",
+                &mut config.funding_budget_lamports,
             )?;
         }
         if let Some(log) = log_override {
