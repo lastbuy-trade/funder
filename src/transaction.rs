@@ -16,6 +16,52 @@ use solana_pubkey::Pubkey;
 use solana_transaction::versioned::VersionedTransaction;
 use thiserror::Error;
 
+const FUND_CURVE_ACCOUNT_INDEX: usize = 1;
+const FUND_MINT_ACCOUNT_INDEX: usize = 3;
+const CLAIM_CURVE_ACCOUNT_INDEX: usize = 8;
+const CLAIM_MINT_ACCOUNT_INDEX: usize = 11;
+
+/// Check the stable LastBuy instruction ABI shared by journaling and settlement validation.
+pub(crate) fn matches_application_instruction(
+    tx: &VersionedTransaction,
+    payer: &Pubkey,
+    curve: &Pubkey,
+    mint: &Pubkey,
+    operation: crate::ledger::Operation,
+) -> bool {
+    let keys = tx.message.static_account_keys();
+    let (discriminator, curve_index, mint_index) = match operation {
+        crate::ledger::Operation::Fund => (
+            lastbuy_sdk::FUND_MIGRATION_DISCRIMINATOR.as_slice(),
+            FUND_CURVE_ACCOUNT_INDEX,
+            FUND_MINT_ACCOUNT_INDEX,
+        ),
+        crate::ledger::Operation::Claim => (
+            lastbuy_sdk::CLAIM_CREATOR_FEE_DISCRIMINATOR.as_slice(),
+            CLAIM_CURVE_ACCOUNT_INDEX,
+            CLAIM_MINT_ACCOUNT_INDEX,
+        ),
+    };
+    let instructions = tx.message.instructions();
+    let Some(ix) = instructions.first() else {
+        return false;
+    };
+    instructions.len() == 1
+        && keys.get(ix.program_id_index as usize) == Some(&lastbuy_sdk::PROGRAM_ID)
+        && ix.data.as_slice() == discriminator
+        && ix.accounts.first().and_then(|i| keys.get(*i as usize)) == Some(payer)
+        && ix
+            .accounts
+            .get(curve_index)
+            .and_then(|i| keys.get(*i as usize))
+            == Some(curve)
+        && ix
+            .accounts
+            .get(mint_index)
+            .and_then(|i| keys.get(*i as usize))
+            == Some(mint)
+}
+
 #[derive(Debug, Error)]
 pub enum BuildError {
     #[error("curve address does not match its mint")]

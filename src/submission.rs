@@ -300,48 +300,23 @@ pub fn validate_attempt(attempt: &Attempt) -> Result<(), SubmissionError> {
         .map_err(|_| SubmissionError::InvalidAttempt)?;
     let curve = solana_pubkey::Pubkey::from_str(&attempt.curve)
         .map_err(|_| SubmissionError::InvalidAttempt)?;
-    let keys = tx.message.static_account_keys();
-    let (discriminator, curve_index, mint_index) = match attempt.operation {
-        Operation::Fund => (lastbuy_sdk::FUND_MIGRATION_DISCRIMINATOR.as_slice(), 1, 3),
-        Operation::Claim => (
-            lastbuy_sdk::CLAIM_CREATOR_FEE_DISCRIMINATOR.as_slice(),
-            8,
-            11,
-        ),
-    };
-    let instructions = tx.message.instructions();
-    let ix = instructions
-        .first()
-        .ok_or(SubmissionError::InvalidAttempt)?;
     if !matches!(tx.message, VersionedMessage::V1(_))
         || tx.signatures.first() != Some(&signature)
         || tx.message.static_account_keys().first() != Some(&payer)
         || *tx.message.recent_blockhash() != blockhash
         || lastbuy_sdk::pda::derive_curve(&mint).0 != curve
-        || instructions.len() != 1
-        || keys.get(ix.program_id_index as usize) != Some(&lastbuy_sdk::PROGRAM_ID)
-        || ix.data.as_slice() != discriminator
-        || ix.accounts.first().and_then(|i| keys.get(*i as usize)) != Some(&payer)
-        || ix
-            .accounts
-            .get(curve_index)
-            .and_then(|i| keys.get(*i as usize))
-            != Some(&curve)
-        || ix
-            .accounts
-            .get(mint_index)
-            .and_then(|i| keys.get(*i as usize))
-            != Some(&mint)
+        || !crate::transaction::matches_application_instruction(
+            &tx,
+            &payer,
+            &curve,
+            &mint,
+            attempt.operation,
+        )
         || tx.verify_and_hash_message().is_err()
         || wincode::serialize(&tx).map_err(|_| SubmissionError::InvalidAttempt)?
             != attempt.signed_bytes
     {
         return Err(SubmissionError::InvalidAttempt);
-    }
-    // Keep operation identity explicit even though instruction identity is validated by the
-    // transaction builder and the finalized accounting verifier.
-    match attempt.operation {
-        Operation::Fund | Operation::Claim => {}
     }
     Ok(())
 }

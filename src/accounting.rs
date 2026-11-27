@@ -1,4 +1,6 @@
+use lastbuy_sdk::pda::derive_curve;
 use serde::{Deserialize, Serialize};
+use solana_message::VersionedMessage;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -29,8 +31,6 @@ pub fn verify_finalized_transaction(
     mint: &solana_pubkey::Pubkey,
     operation: crate::ledger::Operation,
 ) -> Result<SettlementEvidence, AccountingError> {
-    use lastbuy_sdk::{PROGRAM_ID, pda::derive_curve};
-    use solana_message::VersionedMessage;
     if !matches!(tx.message, VersionedMessage::V1(_))
         || tx.verify_and_hash_message().is_err()
         || tx.message.static_account_keys().first() != Some(payer)
@@ -39,35 +39,7 @@ pub fn verify_finalized_transaction(
         return Err(AccountingError::InvalidEvidence);
     }
     let keys = tx.message.static_account_keys();
-    let (discriminator, curve_index, mint_index) = match operation {
-        crate::ledger::Operation::Fund => {
-            (lastbuy_sdk::FUND_MIGRATION_DISCRIMINATOR.as_slice(), 1, 3)
-        }
-        crate::ledger::Operation::Claim => (
-            lastbuy_sdk::CLAIM_CREATOR_FEE_DISCRIMINATOR.as_slice(),
-            8,
-            11,
-        ),
-    };
-    let instructions = tx.message.instructions();
-    let ix = instructions
-        .first()
-        .ok_or(AccountingError::InvalidEvidence)?;
-    if instructions.len() != 1
-        || keys.get(ix.program_id_index as usize) != Some(&PROGRAM_ID)
-        || ix.data.as_slice() != discriminator
-        || ix.accounts.first().and_then(|i| keys.get(*i as usize)) != Some(payer)
-        || ix
-            .accounts
-            .get(curve_index)
-            .and_then(|i| keys.get(*i as usize))
-            != Some(curve)
-        || ix
-            .accounts
-            .get(mint_index)
-            .and_then(|i| keys.get(*i as usize))
-            != Some(mint)
-    {
+    if !crate::transaction::matches_application_instruction(tx, payer, curve, mint, operation) {
         return Err(AccountingError::InvalidEvidence);
     }
     let pre = &meta.pre_balances;
