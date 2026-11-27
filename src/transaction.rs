@@ -28,8 +28,10 @@ pub enum BuildError {
     PayerMismatch,
     #[error("transaction resource policy is invalid")]
     InvalidPolicy,
-    #[error("compiled transaction exceeds configured size limit")]
+    #[error("serialized transaction exceeds the v1 transaction size limit")]
     TransactionTooLarge,
+    #[error("could not measure serialized signed transaction")]
+    Serialization(#[source] wincode::WriteError),
     #[error("could not compile v1 message: {0}")]
     Compile(#[source] solana_message::CompileError),
     #[error("could not sign transaction: {0}")]
@@ -42,7 +44,6 @@ pub struct ResourcePolicy {
     pub loaded_accounts_data_size_limit: u32,
     pub priority_fee_lamports: u64,
     pub max_priority_fee_lamports: u64,
-    pub max_transaction_size_bytes: usize,
 }
 
 pub fn funding_instruction(
@@ -102,7 +103,6 @@ pub fn sign_v1(
     if policy.compute_unit_limit == 0
         || policy.loaded_accounts_data_size_limit == 0
         || policy.priority_fee_lamports > policy.max_priority_fee_lamports
-        || policy.max_transaction_size_bytes == 0
     {
         return Err(BuildError::InvalidPolicy);
     }
@@ -115,8 +115,8 @@ pub fn sign_v1(
             .map_err(BuildError::Compile)?;
     let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[payer])
         .map_err(BuildError::Sign)?;
-    if wincode::serialized_size(&tx).unwrap_or(u64::MAX) > policy.max_transaction_size_bytes as u64
-    {
+    let signed_size = wincode::serialized_size(&tx).map_err(BuildError::Serialization)?;
+    if signed_size > solana_message::v1::MAX_TRANSACTION_SIZE as u64 {
         return Err(BuildError::TransactionTooLarge);
     }
     Ok(tx)
@@ -238,7 +238,6 @@ mod tests {
                 loaded_accounts_data_size_limit: 1_000_000,
                 priority_fee_lamports: 1,
                 max_priority_fee_lamports: 10,
-                max_transaction_size_bytes: 1232,
             },
         )
         .unwrap();
@@ -261,12 +260,11 @@ mod tests {
             loaded_accounts_data_size_limit: 64 * 1024 * 1024,
             priority_fee_lamports: 1_000,
             max_priority_fee_lamports: 10_000,
-            max_transaction_size_bytes: 1232,
         };
         let tx = sign_v1(&[fund], &payer, solana_hash::Hash::default(), policy).unwrap();
         assert!(matches!(tx.message, VersionedMessage::V1(_)));
         let bytes = wincode::serialize(&tx).unwrap();
-        assert!(bytes.len() <= policy.max_transaction_size_bytes);
+        assert!(bytes.len() <= solana_message::v1::MAX_TRANSACTION_SIZE);
         assert_eq!(
             wincode::deserialize::<VersionedTransaction>(&bytes).unwrap(),
             tx
@@ -277,7 +275,7 @@ mod tests {
         let tx = sign_v1(&[claim], &payer, solana_hash::Hash::default(), policy).unwrap();
         assert!(matches!(tx.message, VersionedMessage::V1(_)));
         let bytes = wincode::serialize(&tx).unwrap();
-        assert!(bytes.len() <= policy.max_transaction_size_bytes);
+        assert!(bytes.len() <= solana_message::v1::MAX_TRANSACTION_SIZE);
         assert_eq!(
             wincode::deserialize::<VersionedTransaction>(&bytes).unwrap(),
             tx
