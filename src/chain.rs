@@ -7,6 +7,8 @@ use solana_pubkey::Pubkey;
 use thiserror::Error;
 
 pub const CURVE_STATUS_OFFSET: u64 = ANCHOR_DISCRIMINATOR_SIZE as u64 + 1;
+// Borsh layout is discriminator, bump, status, then migration_funder Pubkey.
+pub const MIGRATION_FUNDER_OFFSET: u64 = CURVE_STATUS_OFFSET + 1;
 pub const GRADUATED_STATUS_TAG: u8 = 4;
 
 #[derive(Debug, Error)]
