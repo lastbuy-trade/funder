@@ -111,8 +111,10 @@ pub async fn run(
             &mut last_slot,
         )
         .await;
-        reconcile_needed.store(true, Ordering::Release);
-        set_connection(&connection, false);
+        if *connection.borrow() {
+            reconcile_needed.store(true, Ordering::Release);
+            set_connection(&connection, false);
+        }
         // Retry live after a rejected or unavailable replay; a full scan provides recovery.
         replay = from_slot.is_none();
         if result {
@@ -213,6 +215,7 @@ async fn consume(
     };
     reconcile_needed.store(true, Ordering::Release);
     set_connection(connection, true);
+    log::info!("Yellowstone gRPC subscription established; replay_requested={replay_requested}; from_slot={from_slot:?}");
     let mut progressed = false;
     let mut progress = SlotProgress::new(config.idle_timeout, Instant::now());
     loop {
@@ -275,12 +278,13 @@ async fn consume(
                 MonitorEvent::Slot(slot) => *slot,
             };
             match sender.try_send(event) {
-                Ok(()) => *last_slot = Some(last_slot.unwrap_or(0).max(slot)),
+                Ok(()) => {
+                    *last_slot = Some(last_slot.unwrap_or(0).max(slot));
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    log::warn!(
-                        "monitor event queue full; reconciliation required; replay_requested={replay_requested}"
-                    );
-                    reconcile_needed.store(true, Ordering::Release)
+                    if !reconcile_needed.swap(true, Ordering::AcqRel) {
+                        log::warn!("monitor event queue full; reconciliation required; replay_requested={replay_requested}");
+                    }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => return progressed,
             }
