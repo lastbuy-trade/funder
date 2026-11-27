@@ -1,8 +1,20 @@
 //! Durable submission boundaries shared by funding and claim workflows.
 use crate::ledger::{Attempt, Ledger, LedgerError, Operation, Record};
-use std::str::FromStr;
-use std::time::Duration;
+use solana_commitment_config::CommitmentConfig;
+use solana_message::VersionedMessage;
+use solana_rpc_client::{
+    api::{config::RpcSendTransactionConfig, request::RpcRequest},
+    nonblocking::rpc_client::RpcClient,
+};
+use solana_rpc_client_types::config::RpcTransactionConfig;
+use solana_signature::Signature;
+use solana_transaction::versioned::VersionedTransaction;
+use solana_transaction_status_client_types::UiTransactionEncoding;
+use std::{str::FromStr, time::Duration};
 use thiserror::Error;
+
+const SUPPORTED_TRANSACTION_VERSION: u8 = 1;
+const MAX_TRANSACTION_RETRIES: usize = 0;
 
 #[derive(Debug, Error)]
 pub enum SubmissionError {
@@ -33,7 +45,7 @@ pub enum RecoveryResult {
 
 /// Submit an already policy-checked new attempt. The intent is synced before the RPC call.
 pub async fn submit_initial(
-    rpc: &solana_rpc_client::nonblocking::rpc_client::RpcClient,
+    rpc: &RpcClient,
     ledger: &mut Ledger,
     attempt: Attempt,
     timeout: Duration,
@@ -48,24 +60,25 @@ pub async fn submit_initial(
     persist_attempt(ledger, attempt.clone())?;
     persist_send_intent(ledger, &attempt.signature)?;
     send_exact(rpc, &attempt, timeout).await?;
-    log::info!("{} submitted; curve={} mint={} signature={}", attempt.operation, attempt.curve, attempt.mint, attempt.signature);
+    log::info!(
+        "{} submitted; curve={} mint={} signature={}",
+        attempt.operation,
+        attempt.curve,
+        attempt.mint,
+        attempt.signature
+    );
     Ok(RecoveryResult::Sent)
 }
 
 /// Reconcile one signature. Set `allow_resend` only after a fresh operation-specific
 /// simulation and funding/balance policy check by the workflow.
 pub async fn recover_attempt(
-    rpc: &solana_rpc_client::nonblocking::rpc_client::RpcClient,
+    rpc: &RpcClient,
     ledger: &mut Ledger,
     signature_text: &str,
     timeout: Duration,
     allow_resend: bool,
 ) -> Result<RecoveryResult, SubmissionError> {
-    use solana_commitment_config::CommitmentConfig;
-    use solana_rpc_client::api::request::RpcRequest;
-    use solana_rpc_client_types::config::RpcTransactionConfig;
-    use solana_transaction_status_client_types::UiTransactionEncoding;
-
     let attempt = ledger
         .replay
         .unresolved_attempts()
@@ -87,8 +100,7 @@ pub async fn recover_attempt(
         return Ok(RecoveryResult::NeverSubmitted);
     }
 
-    let sig = solana_signature::Signature::from_str(signature_text)
-        .map_err(|_| SubmissionError::InvalidAttempt)?;
+    let sig = Signature::from_str(signature_text).map_err(|_| SubmissionError::InvalidAttempt)?;
     let statuses = tokio::time::timeout(timeout, rpc.get_signature_statuses_with_history(&[sig]))
         .await
         .map_err(|_| SubmissionError::Timeout)??
@@ -100,7 +112,7 @@ pub async fn recover_attempt(
     let config = RpcTransactionConfig {
         encoding: Some(UiTransactionEncoding::Base64),
         commitment: Some(CommitmentConfig::finalized()),
-        max_supported_transaction_version: Some(1),
+        max_supported_transaction_version: Some(SUPPORTED_TRANSACTION_VERSION),
         min_context_slot: status.as_ref().map(|s| s.slot),
     };
     let response: Option<
@@ -114,64 +126,111 @@ pub async fn recover_attempt(
     )
     .await
     .map_err(|_| SubmissionError::Timeout)??;
-    if let Some(response) = response {
-        let Some(meta) = response.transaction.meta.as_ref() else {
-            return Ok(RecoveryResult::Pending);
-        };
-        let Some(tx) = response.transaction.transaction.decode() else {
-            return Ok(RecoveryResult::Pending);
-        };
-        let payer = solana_pubkey::Pubkey::from_str(&attempt.payer)
-            .map_err(|_| SubmissionError::InvalidAttempt)?;
-        let curve = solana_pubkey::Pubkey::from_str(&attempt.curve)
-            .map_err(|_| SubmissionError::InvalidAttempt)?;
-        let mint = solana_pubkey::Pubkey::from_str(&attempt.mint)
-            .map_err(|_| SubmissionError::InvalidAttempt)?;
-        if status.as_ref().is_some_and(|status| {
-            response.slot != status.slot
-                || status.err.as_ref().map(ToString::to_string)
-                    != meta.err.as_ref().map(ToString::to_string)
-        }) || wincode::serialize(&tx).map_err(|_| SubmissionError::FinalizedEvidence)?
-            != attempt.signed_bytes
-        {
-            return Err(SubmissionError::FinalizedEvidence);
+    match response {
+        Some(response) => settle_finalized(&attempt, ledger, response, status.as_ref()),
+        None => {
+            recover_missing_transaction(
+                rpc,
+                ledger,
+                &attempt,
+                status.is_some(),
+                timeout,
+                allow_resend,
+            )
+            .await
         }
-        let ev = crate::accounting::verify_finalized_transaction(
-            &tx,
-            meta,
-            &payer,
-            &curve,
-            &mint,
-            attempt.operation,
-        )
-        .map_err(|_| SubmissionError::FinalizedEvidence)?;
-        ledger.append(Record::Finalized {
-            settlement: crate::ledger::Settlement {
-                signature: attempt.signature.clone(),
-                slot: response.slot,
-                success: ev.success,
-                fee_lamports: ev.fee_lamports,
-                payer_pre: ev.payer_pre,
-                payer_post: ev.payer_post,
-                delta_lamports: ev.delta_lamports,
-                curve_pre: ev.curve_pre,
-                curve_post: ev.curve_post,
-                evidence: "finalized signed transaction and complete metadata".into(),
-            },
-        })?;
-        if ev.success {
-            if attempt.operation == Operation::Claim {
-                log::info!("claim finalized successfully; curve={} mint={} signature={} net_delta_lamports={}", attempt.curve, attempt.mint, attempt.signature, ev.delta_lamports);
-            } else {
-                log::info!("{} finalized successfully; curve={} mint={} signature={}", attempt.operation, attempt.curve, attempt.mint, attempt.signature);
-            }
-        } else {
-            log::warn!("{} finalized with on-chain failure; curve={} mint={} signature={}", attempt.operation, attempt.curve, attempt.mint, attempt.signature);
-        }
-        return Ok(RecoveryResult::Settled);
     }
+}
 
-    if status.is_some()
+fn settle_finalized(
+    attempt: &Attempt,
+    ledger: &mut Ledger,
+    response: solana_transaction_status_client_types::EncodedConfirmedTransactionWithStatusMeta,
+    status: Option<&solana_transaction_status_client_types::TransactionStatus>,
+) -> Result<RecoveryResult, SubmissionError> {
+    let Some(meta) = response.transaction.meta.as_ref() else {
+        return Ok(RecoveryResult::Pending);
+    };
+    let Some(tx) = response.transaction.transaction.decode() else {
+        return Ok(RecoveryResult::Pending);
+    };
+    let payer = solana_pubkey::Pubkey::from_str(&attempt.payer)
+        .map_err(|_| SubmissionError::InvalidAttempt)?;
+    let curve = solana_pubkey::Pubkey::from_str(&attempt.curve)
+        .map_err(|_| SubmissionError::InvalidAttempt)?;
+    let mint = solana_pubkey::Pubkey::from_str(&attempt.mint)
+        .map_err(|_| SubmissionError::InvalidAttempt)?;
+    if status.is_some_and(|status| {
+        response.slot != status.slot
+            || status.err.as_ref().map(ToString::to_string)
+                != meta.err.as_ref().map(ToString::to_string)
+    }) || wincode::serialize(&tx).map_err(|_| SubmissionError::FinalizedEvidence)?
+        != attempt.signed_bytes
+    {
+        return Err(SubmissionError::FinalizedEvidence);
+    }
+    let ev = crate::accounting::verify_finalized_transaction(
+        &tx,
+        meta,
+        &payer,
+        &curve,
+        &mint,
+        attempt.operation,
+    )
+    .map_err(|_| SubmissionError::FinalizedEvidence)?;
+    ledger.append(Record::Finalized {
+        settlement: crate::ledger::Settlement {
+            signature: attempt.signature.clone(),
+            slot: response.slot,
+            success: ev.success,
+            fee_lamports: ev.fee_lamports,
+            payer_pre: ev.payer_pre,
+            payer_post: ev.payer_post,
+            delta_lamports: ev.delta_lamports,
+            curve_pre: ev.curve_pre,
+            curve_post: ev.curve_post,
+            evidence: "finalized signed transaction and complete metadata".into(),
+        },
+    })?;
+    if ev.success {
+        if attempt.operation == Operation::Claim {
+            log::info!(
+                "claim finalized successfully; curve={} mint={} signature={} net_delta_lamports={}",
+                attempt.curve,
+                attempt.mint,
+                attempt.signature,
+                ev.delta_lamports
+            );
+        } else {
+            log::info!(
+                "{} finalized successfully; curve={} mint={} signature={}",
+                attempt.operation,
+                attempt.curve,
+                attempt.mint,
+                attempt.signature
+            );
+        }
+    } else {
+        log::warn!(
+            "{} finalized with on-chain failure; curve={} mint={} signature={}",
+            attempt.operation,
+            attempt.curve,
+            attempt.mint,
+            attempt.signature
+        );
+    }
+    Ok(RecoveryResult::Settled)
+}
+
+async fn recover_missing_transaction(
+    rpc: &RpcClient,
+    ledger: &mut Ledger,
+    attempt: &Attempt,
+    has_status: bool,
+    timeout: Duration,
+    allow_resend: bool,
+) -> Result<RecoveryResult, SubmissionError> {
+    if has_status
         || ledger
             .replay
             .expired_unresolved
@@ -218,26 +277,29 @@ pub async fn recover_attempt(
     if height > attempt.last_valid_block_height {
         return Ok(RecoveryResult::Pending);
     }
-    send_exact(rpc, &attempt, timeout).await?;
-    log::info!("{} same-signed transaction resent; curve={} mint={} signature={}", attempt.operation, attempt.curve, attempt.mint, attempt.signature);
+    send_exact(rpc, attempt, timeout).await?;
+    log::info!(
+        "{} same-signed transaction resent; curve={} mint={} signature={}",
+        attempt.operation,
+        attempt.curve,
+        attempt.mint,
+        attempt.signature
+    );
     Ok(RecoveryResult::Sent)
 }
 
 async fn send_exact(
-    rpc: &solana_rpc_client::nonblocking::rpc_client::RpcClient,
+    rpc: &RpcClient,
     attempt: &Attempt,
     timeout: Duration,
 ) -> Result<(), SubmissionError> {
-    use solana_commitment_config::CommitmentConfig;
-    use solana_rpc_client::api::config::RpcSendTransactionConfig;
-    let tx: solana_transaction::versioned::VersionedTransaction =
-        wincode::deserialize_exact(&attempt.signed_bytes)
-            .map_err(|_| SubmissionError::InvalidAttempt)?;
-    let expected = solana_signature::Signature::from_str(&attempt.signature)
+    let tx: VersionedTransaction = wincode::deserialize_exact(&attempt.signed_bytes)
         .map_err(|_| SubmissionError::InvalidAttempt)?;
+    let expected =
+        Signature::from_str(&attempt.signature).map_err(|_| SubmissionError::InvalidAttempt)?;
     let config = RpcSendTransactionConfig {
         preflight_commitment: Some(CommitmentConfig::confirmed().commitment),
-        max_retries: Some(0),
+        max_retries: Some(MAX_TRANSACTION_RETRIES),
         ..Default::default()
     };
     let sent = tokio::time::timeout(timeout, rpc.send_transaction_with_config(&tx, config))
@@ -284,10 +346,6 @@ pub fn retransmission_bytes(
 }
 
 pub fn validate_attempt(attempt: &Attempt) -> Result<(), SubmissionError> {
-    use solana_message::VersionedMessage;
-    use solana_signature::Signature;
-    use solana_transaction::versioned::VersionedTransaction;
-
     let tx: VersionedTransaction = wincode::deserialize_exact(&attempt.signed_bytes)
         .map_err(|_| SubmissionError::InvalidAttempt)?;
     let signature =
