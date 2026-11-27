@@ -230,7 +230,7 @@ async fn recover_all(
             .any(|attempt| attempt.signature == signature)
             && !ledger.replay.expired_unresolved.contains_key(&signature)
             && retransmitted.get(&signature).copied().unwrap_or(0)
-                < config.max_attempts.saturating_sub(1)
+                < config.max_transaction_attempts.saturating_sub(1)
         {
             let attempt = ledger
                 .replay
@@ -389,7 +389,7 @@ async fn fund_one(
         .attempts_for_curve(&curve.to_string())
         .filter(|attempt| attempt.operation == crate::ledger::Operation::Fund)
         .count()
-        >= config.max_attempts
+        >= config.max_transaction_attempts
     {
         return Ok(());
     }
@@ -420,7 +420,6 @@ async fn fund_one(
         loaded_accounts_data_size_limit: config.loaded_accounts_data_size_limit,
         priority_fee_lamports: config.priority_fee_lamports,
         max_priority_fee_lamports: config.max_priority_fee_lamports,
-        max_transaction_size_bytes: config.max_transaction_size_bytes,
     };
     let tx = crate::transaction::sign_v1(&[ix], payer, blockhash, policy)
         .map_err(|_| RuntimeError::InvalidData)?;
@@ -834,7 +833,6 @@ async fn claim_one(
             loaded_accounts_data_size_limit: config.loaded_accounts_data_size_limit,
             priority_fee_lamports: config.priority_fee_lamports,
             max_priority_fee_lamports: config.max_priority_fee_lamports,
-            max_transaction_size_bytes: config.max_transaction_size_bytes,
         },
     )
     .map_err(|_| RuntimeError::InvalidData)?;
