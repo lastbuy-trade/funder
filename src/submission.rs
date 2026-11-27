@@ -361,7 +361,6 @@ mod tests {
                 loaded_accounts_data_size_limit: 1_000_000,
                 priority_fee_lamports: 5,
                 max_priority_fee_lamports: 10,
-                max_transaction_size_bytes: 1232,
             },
         )
         .unwrap();
