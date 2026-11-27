@@ -1,6 +1,6 @@
-# LastBuy Funder
+**Earn SOL by running a LastBuy Funder. Claim creator rewards from the bonding curves you fund.**
 
-LastBuy Funder funds eligible migration curves, then claims creator rewards for curves it funded. Funding and claims submit on chain and spend SOL from the configured payer. Claims can be run again later to collect additional rewards.
+LastBuy Funder funds eligible bonding curves for migration. Funding and reward claims are on-chain transactions that spend SOL from the configured payer. You can run claims again later to collect additional rewards.
 
 ## Basic setup
 
