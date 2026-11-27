@@ -1,27 +1,41 @@
 //! Funder discovery and operation orchestration.
-use crate::{config::Config, ledger::Ledger, monitor::ConnectionState};
+use crate::{
+    chain::{CurveError, claimable_by, decode_curve, fundable},
+    config::Config,
+    ledger::{Attempt, FundedRecord, Ledger, LedgerError, Operation},
+    monitor::{self, ConnectionState, MonitorEvent},
+    reconcile::{self, FailureClass, ScanError, Snapshot},
+    submission::{self, RecoveryResult, SubmissionError},
+    transaction::{ResourcePolicy, claim_instruction, funding_instruction, sign_v1},
+};
 use borsh::BorshDeserialize;
+use lastbuy_sdk::bonding_curve::CurveState;
 use solana_commitment_config::CommitmentConfig as RpcCommitment;
 use solana_keypair::{EncodableKey, Keypair};
 use solana_message::VersionedMessage;
+use solana_pubkey::Pubkey;
 use solana_rpc_client::{
     api::config::{CommitmentConfig, RpcAccountInfoConfig, RpcSimulateTransactionConfig},
     nonblocking::rpc_client::RpcClient,
 };
 use solana_signer::Signer;
+use solana_transaction::versioned::VersionedTransaction;
 use std::{
+    collections::{HashMap, HashSet},
     str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 use thiserror::Error;
+use tokio::time::Instant;
 
-const MIN_SCAN_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
-const MIN_RECOVERY_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+const MIN_SCAN_PERIOD: Duration = Duration::from_secs(1);
+const MIN_RECOVERY_PERIOD: Duration = Duration::from_secs(1);
 const MAX_BACKOFF_SHIFT: u32 = 16;
-const CLAIM_CONFIRMATION_POLL_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+const CLAIM_CONFIRMATION_POLL_PERIOD: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReconnectFence {
@@ -39,13 +53,13 @@ struct PendingRebase {
 type ScanTask = tokio::task::JoinHandle<Result<ScanSuccess, ScanFailure>>;
 
 struct ScanSuccess {
-    snapshot: crate::reconcile::Snapshot<lastbuy_sdk::bonding_curve::CurveState>,
+    snapshot: Snapshot<CurveState>,
     rebase: Option<PendingRebase>,
     generation: u64,
 }
 
 struct ScanFailure {
-    error: crate::reconcile::ScanError,
+    error: ScanError,
     requested_floor: u64,
     rebase: Option<PendingRebase>,
     generation: u64,
@@ -61,7 +75,7 @@ struct RuntimeContext<'a> {
     payer: &'a Keypair,
     rpc: Arc<RpcClient>,
     ledger_genesis: String,
-    events: tokio::sync::mpsc::Receiver<crate::monitor::MonitorEvent>,
+    events: tokio::sync::mpsc::Receiver<MonitorEvent>,
     connection: tokio::sync::watch::Receiver<ConnectionState>,
     reconcile_needed: Arc<AtomicBool>,
     replay_cursor: Arc<std::sync::Mutex<Option<u64>>>,
@@ -72,12 +86,12 @@ struct RuntimeContext<'a> {
 
 struct RuntimeState {
     ledger: Ledger,
-    retransmitted: std::collections::HashMap<String, usize>,
-    attempted_recent: std::collections::HashMap<String, tokio::time::Instant>,
+    retransmitted: HashMap<String, usize>,
+    attempted_recent: HashMap<String, Instant>,
     scan_interval: tokio::time::Interval,
     recovery_interval: tokio::time::Interval,
     scan_failures: u32,
-    scan_not_before: tokio::time::Instant,
+    scan_not_before: Instant,
     last_slot: u64,
     active_generation: u64,
     live_slot: Option<u64>,
@@ -137,7 +151,7 @@ impl RuntimeState {
         self.stale_floor = None;
         self.pending_rebase = None;
         self.scan_failures = 0;
-        self.scan_not_before = tokio::time::Instant::now();
+        self.scan_not_before = Instant::now();
         if rebase.is_some() {
             self.last_slot = snapshot_slot.max(self.live_slot.unwrap_or(0));
             self.fence_generation = self.active_generation;
@@ -156,7 +170,7 @@ impl RuntimeState {
         rpc: &Arc<RpcClient>,
         connection: ConnectionState,
         force_live_generation: &Arc<std::sync::atomic::AtomicU64>,
-        timeout: std::time::Duration,
+        timeout: Duration,
     ) {
         let min_slot = self.stale_floor.unwrap_or(self.last_slot);
         let generation = self.active_generation;
@@ -213,7 +227,7 @@ impl RuntimeState {
 
     async fn handle_monitor_event(
         &mut self,
-        event: crate::monitor::MonitorEvent,
+        event: MonitorEvent,
         config: &Config,
         rpc: &RpcClient,
         payer: &Keypair,
@@ -222,7 +236,7 @@ impl RuntimeState {
         reconcile_needed: &AtomicBool,
     ) -> Result<LoopAction, RuntimeError> {
         match event {
-            crate::monitor::MonitorEvent::Slot {
+            MonitorEvent::Slot {
                 generation,
                 live,
                 slot,
@@ -246,7 +260,7 @@ impl RuntimeState {
                 }
                 Ok(LoopAction::Proceed)
             }
-            crate::monitor::MonitorEvent::Account { generation, update } => {
+            MonitorEvent::Account { generation, update } => {
                 let current_generation = connection.borrow().generation;
                 if current_generation > self.active_generation {
                     self.transition_generation(
@@ -287,7 +301,7 @@ impl RuntimeState {
         rpc: &RpcClient,
         payer: &Keypair,
         connection: &tokio::sync::watch::Receiver<ConnectionState>,
-        events: &mut tokio::sync::mpsc::Receiver<crate::monitor::MonitorEvent>,
+        events: &mut tokio::sync::mpsc::Receiver<MonitorEvent>,
         reconcile_needed: &AtomicBool,
         replay_cursor: &std::sync::Mutex<Option<u64>>,
     ) -> Result<LoopAction, RuntimeError> {
@@ -327,7 +341,7 @@ impl RuntimeState {
         for _ in 0..queued {
             let Ok(event) = events.try_recv() else { break };
             match event {
-                crate::monitor::MonitorEvent::Slot {
+                MonitorEvent::Slot {
                     generation,
                     live,
                     slot,
@@ -337,7 +351,7 @@ impl RuntimeState {
                     }
                     self.last_slot = self.last_slot.max(slot);
                 }
-                crate::monitor::MonitorEvent::Account { generation, update }
+                MonitorEvent::Account { generation, update }
                     if generation == current_generation =>
                 {
                     if update.slot > self.last_slot {
@@ -389,12 +403,12 @@ impl RuntimeState {
             reconcile_needed.store(true, Ordering::Release);
             return LoopAction::Continue;
         }
-        if failure.error.class() == crate::reconcile::FailureClass::StaleContext {
+        if failure.error.class() == FailureClass::StaleContext {
             self.stale_floor.get_or_insert(failure.requested_floor);
             self.pending_rebase = failure.rebase;
         }
         self.schedule_retry(config);
-        if failure.error.class() != crate::reconcile::FailureClass::StaleContext {
+        if failure.error.class() != FailureClass::StaleContext {
             log::warn!("reconciliation failed; class={:?}", failure.error.class());
         }
         reconcile_needed.store(true, Ordering::Release);
@@ -402,11 +416,11 @@ impl RuntimeState {
     }
 }
 
-fn retry_not_before(config: &Config, failures: u32) -> tokio::time::Instant {
+fn retry_not_before(config: &Config, failures: u32) -> Instant {
     let multiplier = 1u32
         .checked_shl(failures.min(MAX_BACKOFF_SHIFT))
         .unwrap_or(u32::MAX);
-    tokio::time::Instant::now()
+    Instant::now()
         + config
             .retry_initial_backoff()
             .saturating_mul(multiplier)
@@ -428,16 +442,16 @@ fn spawn_scan(
     old_fence_generation: u64,
     connection_state: ConnectionState,
     force_live_generation: Arc<std::sync::atomic::AtomicU64>,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> ScanTask {
     tokio::spawn(async move {
-        match crate::reconcile::scan(&rpc, Some(scan_floor), timeout).await {
+        match reconcile::scan(&rpc, Some(scan_floor), timeout).await {
             Ok(snapshot) => Ok(ScanSuccess {
                 snapshot,
                 rebase: candidate_rebase,
                 generation,
             }),
-            Err(error) if error.class() == crate::reconcile::FailureClass::StaleContext => {
+            Err(error) if error.class() == FailureClass::StaleContext => {
                 match tokio::time::timeout(
                     timeout,
                     rpc.get_slot_with_commitment(CommitmentConfig::confirmed()),
@@ -528,7 +542,7 @@ pub enum RuntimeError {
     #[error("RPC request failed")]
     Rpc(#[from] solana_rpc_client::api::client_error::Error),
     #[error("ledger error: {0}")]
-    Ledger(#[from] crate::ledger::LedgerError),
+    Ledger(#[from] LedgerError),
     #[error("curve or transaction data was invalid")]
     InvalidData,
     #[error("ledger identity could not be parsed")]
@@ -536,9 +550,9 @@ pub enum RuntimeError {
     #[error("RPC genesis hash differs from the open ledger; refusing to continue on another chain")]
     GenesisMismatch,
     #[error("curve validation failed")]
-    Curve(#[from] crate::chain::CurveError),
+    Curve(#[from] CurveError),
     #[error("submission or settlement failed: {0}")]
-    Submission(#[from] crate::submission::SubmissionError),
+    Submission(#[from] SubmissionError),
 }
 
 fn open_keypair(config: &Config) -> Result<Keypair, RuntimeError> {
@@ -564,7 +578,7 @@ async fn open_ledger(
 async fn verify_genesis(
     rpc: &RpcClient,
     expected: &str,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> Result<(), RuntimeError> {
     let actual = tokio::time::timeout(timeout, rpc.get_genesis_hash())
         .await
@@ -591,8 +605,8 @@ pub async fn run(config: Config) -> Result<(), RuntimeError> {
     let replay_cursor = Arc::new(std::sync::Mutex::new(None));
     let force_live_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     log::info!("starting Yellowstone gRPC listener");
-    let monitor = tokio::spawn(crate::monitor::run(
-        crate::monitor::MonitorConfig {
+    let monitor = tokio::spawn(monitor::run(
+        monitor::MonitorConfig {
             endpoint: config.grpc_url.clone(),
             token: config.grpc_x_token.clone(),
             global_config: lastbuy_sdk::pda::derive_global_config().0.to_string(),
@@ -605,7 +619,7 @@ pub async fn run(config: Config) -> Result<(), RuntimeError> {
         replay_cursor.clone(),
         force_live_generation.clone(),
     ));
-    let mut retransmitted = std::collections::HashMap::<String, usize>::new();
+    let mut retransmitted = HashMap::<String, usize>::new();
     if let Err(error) = recover_all(&config, &rpc, &mut ledger, &payer, &mut retransmitted).await {
         monitor.abort();
         let _ = monitor.await;
@@ -613,22 +627,19 @@ pub async fn run(config: Config) -> Result<(), RuntimeError> {
     }
     let scan_period = config.scan_interval().max(MIN_SCAN_PERIOD);
     let recovery_period = config.attempt_backoff().max(MIN_RECOVERY_PERIOD);
-    let mut scan_interval =
-        tokio::time::interval_at(tokio::time::Instant::now() + scan_period, scan_period);
+    let mut scan_interval = tokio::time::interval_at(Instant::now() + scan_period, scan_period);
     scan_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut recovery_interval = tokio::time::interval_at(
-        tokio::time::Instant::now() + recovery_period,
-        recovery_period,
-    );
+    let mut recovery_interval =
+        tokio::time::interval_at(Instant::now() + recovery_period, recovery_period);
     recovery_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let state = RuntimeState {
         ledger,
         retransmitted,
-        attempted_recent: std::collections::HashMap::new(),
+        attempted_recent: HashMap::new(),
         scan_interval,
         recovery_interval,
         scan_failures: 0,
-        scan_not_before: tokio::time::Instant::now(),
+        scan_not_before: Instant::now(),
         last_slot: 0,
         active_generation: 0,
         live_slot: None,
@@ -730,7 +741,7 @@ impl RuntimeContext<'_> {
                 }
             }
             if state.scan_task.is_none()
-                && tokio::time::Instant::now() >= state.scan_not_before
+                && Instant::now() >= state.scan_not_before
                 && reconcile_needed.swap(false, Ordering::AcqRel)
             {
                 match verify_genesis(&rpc, &ledger_genesis, config.confirmation_timeout()).await {
@@ -771,18 +782,18 @@ async fn handle_account_update(
     ledger: &mut Ledger,
     update: yellowstone_grpc_proto::geyser::SubscribeUpdateAccount,
     min_context_slot: u64,
-    attempted_recent: &mut std::collections::HashMap<String, tokio::time::Instant>,
+    attempted_recent: &mut HashMap<String, Instant>,
 ) -> Result<(), RuntimeError> {
     let Some(account) = update.account else {
         return Ok(());
     };
     let (Ok(key), Ok(owner)) = (
-        solana_pubkey::Pubkey::try_from(account.pubkey.as_slice()),
-        solana_pubkey::Pubkey::try_from(account.owner.as_slice()),
+        Pubkey::try_from(account.pubkey.as_slice()),
+        Pubkey::try_from(account.owner.as_slice()),
     ) else {
         return Ok(());
     };
-    let Ok(state) = crate::chain::decode_curve(&key, &owner, &account.data) else {
+    let Ok(state) = decode_curve(&key, &owner, &account.data) else {
         return Ok(());
     };
     fund_candidate(
@@ -803,13 +814,13 @@ async fn fund_candidate(
     rpc: &RpcClient,
     payer: &Keypair,
     ledger: &mut Ledger,
-    key: solana_pubkey::Pubkey,
-    state: lastbuy_sdk::bonding_curve::CurveState,
+    key: Pubkey,
+    state: CurveState,
     min_context_slot: u64,
-    attempted_recent: &mut std::collections::HashMap<String, tokio::time::Instant>,
+    attempted_recent: &mut HashMap<String, Instant>,
 ) -> Result<(), RuntimeError> {
     let key_string = key.to_string();
-    if !crate::chain::fundable(&state)
+    if !fundable(&state)
         || attempted_recent
             .get(&key_string)
             .is_some_and(|when| when.elapsed() < config.attempt_backoff())
@@ -822,7 +833,7 @@ async fn fund_candidate(
         }
         log::warn!("curve={key} funding deferred");
     }
-    attempted_recent.insert(key_string, tokio::time::Instant::now());
+    attempted_recent.insert(key_string, Instant::now());
     Ok(())
 }
 
@@ -831,7 +842,7 @@ async fn recover_all(
     rpc: &RpcClient,
     ledger: &mut Ledger,
     payer: &Keypair,
-    retransmitted: &mut std::collections::HashMap<String, usize>,
+    retransmitted: &mut HashMap<String, usize>,
 ) -> Result<(), RuntimeError> {
     let signatures: Vec<String> = ledger
         .replay
@@ -839,7 +850,7 @@ async fn recover_all(
         .map(|attempt| attempt.signature.clone())
         .collect();
     for signature in signatures {
-        let can_retry = match crate::submission::recover_attempt(
+        let can_retry = match submission::recover_attempt(
             rpc,
             ledger,
             &signature,
@@ -848,7 +859,7 @@ async fn recover_all(
         )
         .await
         {
-            Err(crate::submission::SubmissionError::Ledger(error)) => {
+            Err(SubmissionError::Ledger(error)) => {
                 return Err(RuntimeError::Ledger(error));
             }
             Err(_) => {
@@ -863,9 +874,9 @@ async fn recover_all(
                 }
                 false
             }
-            Ok(crate::submission::RecoveryResult::Pending) => true,
-            Ok(crate::submission::RecoveryResult::Settled) => false,
-            Ok(crate::submission::RecoveryResult::NeverSubmitted) => {
+            Ok(RecoveryResult::Pending) => true,
+            Ok(RecoveryResult::Settled) => false,
+            Ok(RecoveryResult::NeverSubmitted) => {
                 if let Some(attempt) = ledger.replay.attempts.get(&signature) {
                     log::info!(
                         "{} was never submitted; curve={} mint={} signature={}",
@@ -877,7 +888,7 @@ async fn recover_all(
                 }
                 false
             }
-            Ok(crate::submission::RecoveryResult::ExpiredUnresolved) => {
+            Ok(RecoveryResult::ExpiredUnresolved) => {
                 if let Some(attempt) = ledger.replay.attempts.get(&signature) {
                     log::info!(
                         "{} expired unresolved; curve={} mint={} signature={}",
@@ -889,7 +900,7 @@ async fn recover_all(
                 }
                 false
             }
-            Ok(crate::submission::RecoveryResult::Sent) => false,
+            Ok(RecoveryResult::Sent) => false,
         };
         if !can_retry {
             continue;
@@ -918,7 +929,7 @@ async fn recover_all(
             }
             {
                 *retransmitted.entry(signature.clone()).or_default() += 1;
-                match crate::submission::recover_attempt(
+                match submission::recover_attempt(
                     rpc,
                     ledger,
                     &signature,
@@ -927,13 +938,13 @@ async fn recover_all(
                 )
                 .await
                 {
-                    Err(crate::submission::SubmissionError::Ledger(error)) => {
+                    Err(SubmissionError::Ledger(error)) => {
                         return Err(RuntimeError::Ledger(error));
                     }
                     Err(_) => log::warn!(
                         "exact transaction retransmission remains unresolved; signature={signature}"
                     ),
-                    Ok(crate::submission::RecoveryResult::Sent) => {}
+                    Ok(RecoveryResult::Sent) => {}
                     Ok(_) => {}
                 }
             }
@@ -946,14 +957,12 @@ async fn preflight_retransmission(
     config: &Config,
     rpc: &RpcClient,
     payer: &Keypair,
-    attempt: &crate::ledger::Attempt,
+    attempt: &Attempt,
 ) -> Result<bool, RuntimeError> {
-    let tx: solana_transaction::versioned::VersionedTransaction =
+    let tx: VersionedTransaction =
         wincode::deserialize_exact(&attempt.signed_bytes).map_err(|_| RuntimeError::InvalidData)?;
-    let curve =
-        solana_pubkey::Pubkey::from_str(&attempt.curve).map_err(|_| RuntimeError::Identity)?;
-    let mint =
-        solana_pubkey::Pubkey::from_str(&attempt.mint).map_err(|_| RuntimeError::Identity)?;
+    let curve = Pubkey::from_str(&attempt.curve).map_err(|_| RuntimeError::Identity)?;
+    let mint = Pubkey::from_str(&attempt.mint).map_err(|_| RuntimeError::Identity)?;
     let accounts = tokio::time::timeout(
         config.confirmation_timeout(),
         rpc.get_multiple_ui_accounts_with_config(
@@ -971,13 +980,13 @@ async fn preflight_retransmission(
     };
     let curve_account = curve_ui.to_account().ok_or(RuntimeError::InvalidData)?;
     let global_account = global_ui.to_account().ok_or(RuntimeError::InvalidData)?;
-    let state = crate::chain::decode_curve(&curve, &curve_account.owner, &curve_account.data)?;
+    let state = decode_curve(&curve, &curve_account.owner, &curve_account.data)?;
     let global = decode_global_config(&global_account.owner, &global_account.data)?;
     match attempt.operation {
-        crate::ledger::Operation::Fund => {
+        Operation::Fund => {
             if payer.pubkey().to_string() != attempt.payer
                 || state.mint != mint
-                || !crate::chain::fundable(&state)
+                || !fundable(&state)
                 || global.admin.is_fund_migration_disabled
                 || global.raydium.raydium_cpmm_migration_coverage_sol == 0
             {
@@ -994,10 +1003,10 @@ async fn preflight_retransmission(
             )
             .await?;
         }
-        crate::ledger::Operation::Claim => {
+        Operation::Claim => {
             if payer.pubkey().to_string() != attempt.payer
                 || state.mint != mint
-                || !crate::chain::claimable_by(&state, &payer.pubkey())
+                || !claimable_by(&state, &payer.pubkey())
                 || global.admin.is_claim_creator_fee_disabled
             {
                 return Ok(false);
@@ -1013,8 +1022,8 @@ async fn fund_one(
     rpc: &RpcClient,
     payer: &Keypair,
     ledger: &mut Ledger,
-    curve: solana_pubkey::Pubkey,
-    observed: lastbuy_sdk::bonding_curve::CurveState,
+    curve: Pubkey,
+    observed: CurveState,
     slot: u64,
 ) -> Result<(), RuntimeError> {
     let curve_id = curve.to_string();
@@ -1024,7 +1033,7 @@ async fn fund_one(
     let mut fund_attempts = 0usize;
     let mut unresolved = false;
     for attempt in ledger.replay.attempts_for_curve(&curve_id) {
-        if attempt.operation == crate::ledger::Operation::Fund {
+        if attempt.operation == Operation::Fund {
             fund_attempts += 1;
             unresolved |= !ledger.replay.settlements.contains_key(&attempt.signature)
                 && !ledger.replay.never_submitted.contains(&attempt.signature);
@@ -1060,8 +1069,8 @@ async fn fund_one(
     };
     let account = curve_ui.to_account().ok_or(RuntimeError::InvalidData)?;
     let global_account = global_ui.to_account().ok_or(RuntimeError::InvalidData)?;
-    let state = crate::chain::decode_curve(&curve, &account.owner, &account.data)?;
-    if state.mint != observed.mint || !crate::chain::fundable(&state) {
+    let state = decode_curve(&curve, &account.owner, &account.data)?;
+    if state.mint != observed.mint || !fundable(&state) {
         return Ok(());
     }
     let global = decode_global_config(&global_account.owner, &global_account.data)?;
@@ -1070,19 +1079,18 @@ async fn fund_one(
     {
         return Ok(());
     }
-    let ix = crate::transaction::funding_instruction(payer.pubkey(), &state, curve)
+    let ix = funding_instruction(payer.pubkey(), &state, curve)
         .map_err(|_| RuntimeError::InvalidData)?;
     let (blockhash, last_valid_block_height) = rpc
         .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
         .await?;
-    let policy = crate::transaction::ResourcePolicy {
+    let policy = ResourcePolicy {
         compute_unit_limit: config.compute_unit_limit,
         loaded_accounts_data_size_limit: config.loaded_accounts_data_size_limit,
         priority_fee_lamports: config.priority_fee_lamports,
         max_priority_fee_lamports: config.max_priority_fee_lamports,
     };
-    let tx = crate::transaction::sign_v1(&[ix], payer, blockhash, policy)
-        .map_err(|_| RuntimeError::InvalidData)?;
+    let tx = sign_v1(&[ix], payer, blockhash, policy).map_err(|_| RuntimeError::InvalidData)?;
     preflight_funding(
         config,
         rpc,
@@ -1098,8 +1106,8 @@ async fn fund_one(
         .first()
         .ok_or(RuntimeError::InvalidData)?
         .to_string();
-    let attempt = crate::ledger::Attempt {
-        operation: crate::ledger::Operation::Fund,
+    let attempt = Attempt {
+        operation: Operation::Fund,
         mint: state.mint.to_string(),
         curve: curve.to_string(),
         signature: signature.clone(),
@@ -1109,11 +1117,9 @@ async fn fund_one(
         last_valid_block_height,
         signed_bytes: wincode::serialize(&tx).map_err(|_| RuntimeError::InvalidData)?,
     };
-    match crate::submission::submit_initial(rpc, ledger, attempt, config.confirmation_timeout())
-        .await
-    {
+    match submission::submit_initial(rpc, ledger, attempt, config.confirmation_timeout()).await {
         Ok(_) => {
-            match crate::submission::recover_attempt(
+            match submission::recover_attempt(
                 rpc,
                 ledger,
                 &signature,
@@ -1122,7 +1128,7 @@ async fn fund_one(
             )
             .await
             {
-                Err(crate::submission::SubmissionError::Ledger(error)) => {
+                Err(SubmissionError::Ledger(error)) => {
                     return Err(RuntimeError::Ledger(error));
                 }
                 Err(_) => {
@@ -1136,7 +1142,7 @@ async fn fund_one(
                 Ok(_) => {}
             }
         }
-        Err(crate::submission::SubmissionError::Ledger(error)) => {
+        Err(SubmissionError::Ledger(error)) => {
             return Err(RuntimeError::Ledger(error));
         }
         Err(_) => log::warn!(
@@ -1152,9 +1158,9 @@ async fn fund_one(
 async fn preflight_funding(
     config: &Config,
     rpc: &RpcClient,
-    tx: &solana_transaction::versioned::VersionedTransaction,
-    payer: solana_pubkey::Pubkey,
-    curve: solana_pubkey::Pubkey,
+    tx: &VersionedTransaction,
+    payer: Pubkey,
+    curve: Pubkey,
     coverage_lamports: u64,
     min_slot: u64,
 ) -> Result<(), RuntimeError> {
@@ -1237,7 +1243,7 @@ async fn preflight_funding(
 async fn preflight_claim(
     config: &Config,
     rpc: &RpcClient,
-    tx: &solana_transaction::versioned::VersionedTransaction,
+    tx: &VersionedTransaction,
 ) -> Result<(), RuntimeError> {
     let VersionedMessage::V1(message) = &tx.message else {
         return Err(RuntimeError::InvalidData);
@@ -1294,7 +1300,7 @@ async fn preflight_claim(
 }
 
 fn decode_global_config(
-    owner: &solana_pubkey::Pubkey,
+    owner: &Pubkey,
     data: &[u8],
 ) -> Result<lastbuy_sdk::accounts::GlobalConfig, RuntimeError> {
     let (discriminator, mut payload) = data
@@ -1317,9 +1323,9 @@ pub struct ClaimSummary {
 }
 
 fn claim_candidates(
-    funded: &[crate::ledger::FundedRecord],
-    attempted_this_invocation: &std::collections::HashSet<String>,
-) -> Vec<crate::ledger::FundedRecord> {
+    funded: &[FundedRecord],
+    attempted_this_invocation: &HashSet<String>,
+) -> Vec<FundedRecord> {
     funded
         .iter()
         .filter(|item| !attempted_this_invocation.contains(&item.curve))
@@ -1342,7 +1348,7 @@ fn record_claim_outcome(summary: &mut ClaimSummary, outcome: ClaimOutcome) {
     }
 }
 
-fn log_claim_deferred(item: &crate::ledger::FundedRecord, reason: &str, signature: Option<&str>) {
+fn log_claim_deferred(item: &FundedRecord, reason: &str, signature: Option<&str>) {
     if let Some(signature) = signature {
         log::info!(
             "claim deferred; curve={} mint={} reason={} signature={}",
@@ -1370,14 +1376,14 @@ pub async fn claim_rewards(config: Config) -> Result<ClaimSummary, RuntimeError>
     let initial_claim_attempts: Vec<(String, String)> = ledger
         .replay
         .unresolved_attempts()
-        .filter(|attempt| attempt.operation == crate::ledger::Operation::Claim)
+        .filter(|attempt| attempt.operation == Operation::Claim)
         .map(|attempt| (attempt.signature.clone(), attempt.curve.clone()))
         .collect();
-    let attempted_at_start: std::collections::HashSet<String> = initial_claim_attempts
+    let attempted_at_start: HashSet<String> = initial_claim_attempts
         .iter()
         .map(|(_, curve)| curve.clone())
         .collect();
-    let mut retransmitted = std::collections::HashMap::new();
+    let mut retransmitted = HashMap::new();
     recover_all(&config, &rpc, &mut ledger, &payer, &mut retransmitted).await?;
     let funded: Vec<_> = ledger.replay.funded_items().cloned().collect();
     let mut summary = ClaimSummary::default();
@@ -1410,11 +1416,7 @@ pub async fn claim_rewards(config: Config) -> Result<ClaimSummary, RuntimeError>
             Ok(outcome) => record_claim_outcome(&mut summary, outcome),
             Err(RuntimeError::Ledger(error)) => return Err(RuntimeError::Ledger(error)),
             Err(RuntimeError::Submission(error)) => {
-                if matches!(
-                    error,
-                    crate::submission::SubmissionError::Timeout
-                        | crate::submission::SubmissionError::Rpc(_)
-                ) {
+                if matches!(error, SubmissionError::Timeout | SubmissionError::Rpc(_)) {
                     summary.deferred += 1;
                     log::info!(
                         "claim deferred; curve={} mint={} reason=rpc_or_timeout",
@@ -1448,10 +1450,10 @@ async fn claim_one(
     rpc: &RpcClient,
     payer: &Keypair,
     ledger: &mut Ledger,
-    item: &crate::ledger::FundedRecord,
+    item: &FundedRecord,
 ) -> Result<ClaimOutcome, RuntimeError> {
-    let mint = solana_pubkey::Pubkey::from_str(&item.mint).map_err(|_| RuntimeError::Identity)?;
-    let curve = solana_pubkey::Pubkey::from_str(&item.curve).map_err(|_| RuntimeError::Identity)?;
+    let mint = Pubkey::from_str(&item.mint).map_err(|_| RuntimeError::Identity)?;
+    let curve = Pubkey::from_str(&item.curve).map_err(|_| RuntimeError::Identity)?;
     let config_key = lastbuy_sdk::pda::derive_global_config().0;
     let accounts = tokio::time::timeout(
         config.confirmation_timeout(),
@@ -1471,8 +1473,8 @@ async fn claim_one(
     };
     let curve_account = curve_ui.to_account().ok_or(RuntimeError::InvalidData)?;
     let config_account = config_ui.to_account().ok_or(RuntimeError::InvalidData)?;
-    let state = crate::chain::decode_curve(&curve, &curve_account.owner, &curve_account.data)?;
-    if !crate::chain::claimable_by(&state, &payer.pubkey()) {
+    let state = decode_curve(&curve, &curve_account.owner, &curve_account.data)?;
+    if !claimable_by(&state, &payer.pubkey()) {
         log_claim_deferred(item, "not_claimable_by_payer", None);
         return Ok(ClaimOutcome::Deferred);
     }
@@ -1532,16 +1534,16 @@ async fn claim_one(
         return Ok(ClaimOutcome::Deferred);
     }
 
-    let ix = crate::transaction::claim_instruction(payer.pubkey(), &state, curve, &global)
+    let ix = claim_instruction(payer.pubkey(), &state, curve, &global)
         .map_err(|_| RuntimeError::InvalidData)?;
     let (blockhash, last_valid_block_height) = rpc
         .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
         .await?;
-    let tx = crate::transaction::sign_v1(
+    let tx = sign_v1(
         &[ix],
         payer,
         blockhash,
-        crate::transaction::ResourcePolicy {
+        ResourcePolicy {
             compute_unit_limit: config.compute_unit_limit,
             loaded_accounts_data_size_limit: config.loaded_accounts_data_size_limit,
             priority_fee_lamports: config.priority_fee_lamports,
@@ -1550,8 +1552,8 @@ async fn claim_one(
     )
     .map_err(|_| RuntimeError::InvalidData)?;
     preflight_claim(config, rpc, &tx).await?;
-    let attempt = crate::ledger::Attempt {
-        operation: crate::ledger::Operation::Claim,
+    let attempt = Attempt {
+        operation: Operation::Claim,
         mint: mint.to_string(),
         curve: curve.to_string(),
         signature: tx
@@ -1568,9 +1570,9 @@ async fn claim_one(
     let signature = attempt.signature.clone();
     let claim_mint = attempt.mint.clone();
     if let Err(error) =
-        crate::submission::submit_initial(rpc, ledger, attempt, config.confirmation_timeout()).await
+        submission::submit_initial(rpc, ledger, attempt, config.confirmation_timeout()).await
     {
-        if let crate::submission::SubmissionError::Ledger(error) = error {
+        if let SubmissionError::Ledger(error) = error {
             return Err(RuntimeError::Ledger(error));
         }
         log::warn!(
@@ -1579,7 +1581,7 @@ async fn claim_one(
             claim_mint,
             signature
         );
-        return match crate::submission::recover_attempt(
+        return match submission::recover_attempt(
             rpc,
             ledger,
             &signature,
@@ -1588,7 +1590,7 @@ async fn claim_one(
         )
         .await
         {
-            Ok(crate::submission::RecoveryResult::Settled)
+            Ok(RecoveryResult::Settled)
                 if ledger
                     .replay
                     .settlements
@@ -1597,19 +1599,17 @@ async fn claim_one(
             {
                 Ok(ClaimOutcome::Claimed)
             }
-            Ok(crate::submission::RecoveryResult::Settled) => Ok(ClaimOutcome::Failed),
-            Err(crate::submission::SubmissionError::Ledger(error)) => {
-                Err(RuntimeError::Ledger(error))
-            }
+            Ok(RecoveryResult::Settled) => Ok(ClaimOutcome::Failed),
+            Err(SubmissionError::Ledger(error)) => Err(RuntimeError::Ledger(error)),
             _ => {
                 log_claim_deferred(item, "submission_unconfirmed", Some(&signature));
                 Ok(ClaimOutcome::Deferred)
             }
         };
     }
-    let deadline = tokio::time::Instant::now() + config.confirmation_timeout();
-    while tokio::time::Instant::now() < deadline {
-        let recovery = match crate::submission::recover_attempt(
+    let deadline = Instant::now() + config.confirmation_timeout();
+    while Instant::now() < deadline {
+        let recovery = match submission::recover_attempt(
             rpc,
             ledger,
             &signature,
@@ -1619,15 +1619,11 @@ async fn claim_one(
         .await
         {
             Ok(result) => result,
-            Err(crate::submission::SubmissionError::Ledger(error)) => {
+            Err(SubmissionError::Ledger(error)) => {
                 return Err(RuntimeError::Ledger(error));
             }
             Err(error) => {
-                let deferred = matches!(
-                    error,
-                    crate::submission::SubmissionError::Timeout
-                        | crate::submission::SubmissionError::Rpc(_)
-                );
+                let deferred = matches!(error, SubmissionError::Timeout | SubmissionError::Rpc(_));
                 if deferred {
                     log_claim_deferred(item, "rpc_or_timeout", Some(&signature));
                     return Ok(ClaimOutcome::Deferred);
@@ -1642,7 +1638,7 @@ async fn claim_one(
             }
         };
         match recovery {
-            crate::submission::RecoveryResult::Settled => {
+            RecoveryResult::Settled => {
                 return Ok(
                     if ledger
                         .replay
@@ -1656,13 +1652,11 @@ async fn claim_one(
                     },
                 );
             }
-            crate::submission::RecoveryResult::ExpiredUnresolved
-            | crate::submission::RecoveryResult::NeverSubmitted => {
+            RecoveryResult::ExpiredUnresolved | RecoveryResult::NeverSubmitted => {
                 log_claim_deferred(item, "signature_not_finalized", Some(&signature));
                 return Ok(ClaimOutcome::Deferred);
             }
-            crate::submission::RecoveryResult::Pending
-            | crate::submission::RecoveryResult::Sent => {
+            RecoveryResult::Pending | RecoveryResult::Sent => {
                 tokio::time::sleep(CLAIM_CONFIRMATION_POLL_PERIOD).await
             }
         }
@@ -1686,20 +1680,20 @@ mod tests {
     #[test]
     fn claim_pass_skips_only_entries_attempted_this_invocation() {
         let funded = vec![
-            crate::ledger::FundedRecord {
+            FundedRecord {
                 mint: "m1".into(),
                 curve: "c1".into(),
                 signature: "f1".into(),
                 slot: 1,
             },
-            crate::ledger::FundedRecord {
+            FundedRecord {
                 mint: "m2".into(),
                 curve: "c2".into(),
                 signature: "f2".into(),
                 slot: 1,
             },
         ];
-        let attempted = std::collections::HashSet::from(["c1".to_owned()]);
+        let attempted = HashSet::from(["c1".to_owned()]);
         assert_eq!(
             claim_candidates(&funded, &attempted)
                 .iter()
@@ -1708,10 +1702,7 @@ mod tests {
             vec!["c2"]
         );
         // A later command gets a fresh per-invocation set and can collect new fees again.
-        assert_eq!(
-            claim_candidates(&funded, &std::collections::HashSet::new()).len(),
-            2
-        );
+        assert_eq!(claim_candidates(&funded, &HashSet::new()).len(), 2);
     }
 
     #[test]
