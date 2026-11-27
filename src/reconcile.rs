@@ -1,10 +1,32 @@
 use crate::chain::{CURVE_STATUS_OFFSET, GRADUATED_STATUS_TAG, MIGRATION_FUNDER_OFFSET};
+use lastbuy_sdk::bonding_curve::{CURVE_STATE_DISCRIMINATOR, CurveState, CurveStatus, PROGRAM_ID};
 use solana_commitment_config::CommitmentConfig;
 use solana_pubkey::Pubkey;
+use solana_rpc_client::{
+    api::{
+        client_error::{Error as RpcClientError, ErrorKind},
+        custom_error::JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
+        filter::{Memcmp, RpcFilterType},
+        request::{RpcError, RpcRequest},
+        response::{Response, RpcKeyedAccount},
+    },
+    nonblocking::rpc_client::RpcClient,
+};
 use solana_rpc_client_types::config::{
     RpcAccountInfoConfig, RpcProgramAccountsConfig, UiAccountEncoding,
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    time::Duration,
+};
+use thiserror::Error;
+
+const RPC_INVALID_REQUEST_CODE_MIN: i64 = -32602;
+const RPC_INVALID_REQUEST_CODE_MAX: i64 = -32600;
+const HTTP_UNAUTHORIZED_STATUS: u16 = 401;
+const HTTP_FORBIDDEN_STATUS: u16 = 403;
+const HTTP_TOO_MANY_REQUESTS_STATUS: u16 = 429;
 
 /// A validated account from a context-bearing confirmed GPA response.
 pub struct Snapshot<T> {
@@ -139,18 +161,6 @@ mod tests {
     }
 }
 
-use lastbuy_sdk::bonding_curve::{CURVE_STATE_DISCRIMINATOR, CurveState, CurveStatus, PROGRAM_ID};
-use solana_rpc_client::{
-    api::{
-        filter::{Memcmp, RpcFilterType},
-        request::RpcRequest,
-        response::{Response, RpcKeyedAccount},
-    },
-    nonblocking::rpc_client::RpcClient,
-};
-use std::{str::FromStr, time::Duration};
-use thiserror::Error;
-
 /// Sanitized failure categories; never include RPC-supplied messages or URLs in logs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureClass {
@@ -164,24 +174,24 @@ pub enum FailureClass {
 
 fn classify_http_status(status: Option<u16>) -> FailureClass {
     match status {
-        Some(401 | 403) => FailureClass::Configuration,
-        Some(429) => FailureClass::Quota,
+        Some(HTTP_UNAUTHORIZED_STATUS | HTTP_FORBIDDEN_STATUS) => FailureClass::Configuration,
+        Some(HTTP_TOO_MANY_REQUESTS_STATUS) => FailureClass::Quota,
         _ => FailureClass::Transport,
     }
 }
 
-pub fn classify_rpc(error: &solana_rpc_client::api::client_error::Error) -> FailureClass {
-    use solana_rpc_client::api::{client_error::ErrorKind, request::RpcError};
+pub fn classify_rpc(error: &RpcClientError) -> FailureClass {
     match error.kind() {
         ErrorKind::Reqwest(err) if err.is_timeout() => FailureClass::Timeout,
         ErrorKind::Reqwest(err) if err.status().is_some() => {
             classify_http_status(err.status().map(|status| status.as_u16()))
         }
-        ErrorKind::RpcError(RpcError::RpcResponseError { code: -32016, .. }) => {
-            FailureClass::StaleContext
-        }
         ErrorKind::RpcError(RpcError::RpcResponseError {
-            code: -32602..=-32600,
+            code: JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
+            ..
+        }) => FailureClass::StaleContext,
+        ErrorKind::RpcError(RpcError::RpcResponseError {
+            code: RPC_INVALID_REQUEST_CODE_MIN..=RPC_INVALID_REQUEST_CODE_MAX,
             ..
         }) => FailureClass::Configuration,
         ErrorKind::SerdeJson(_) => FailureClass::InvalidData,
@@ -194,7 +204,7 @@ pub enum ScanError {
     #[error("reconciliation RPC request timed out")]
     Timeout,
     #[error("reconciliation RPC request failed: {0}")]
-    Rpc(#[from] solana_rpc_client::api::client_error::Error),
+    Rpc(#[from] RpcClientError),
     #[error("reconciliation returned an invalid account address or owner")]
     Address,
     #[error("reconciliation returned invalid account data")]
@@ -295,12 +305,12 @@ async fn scan_status(
 #[cfg(test)]
 mod scan_tests {
     use super::*;
+    use solana_rpc_client::api::{
+        client_error::{Error, ErrorKind},
+        request::{RpcError, RpcResponseErrorData},
+    };
     #[test]
     fn rpc_errors_are_classified_without_exposing_server_messages() {
-        use solana_rpc_client::api::{
-            client_error::{Error, ErrorKind},
-            request::{RpcError, RpcResponseErrorData},
-        };
         for (code, expected) in [
             (-32016, FailureClass::StaleContext),
             (-32602, FailureClass::Configuration),
