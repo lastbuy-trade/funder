@@ -14,7 +14,7 @@ cargo build --release --locked
 ./target/release/funder init
 ```
 
-Edit `funder.toml` and set `keypair_path` to your funded keypair. The default `~/.config/solana/id.json` works with the default Solana CLI keypair.
+In `funder.toml`, set `keypair_path` to a dedicated payer with a limited balance and review `funding_budget_lamports` (default 1 SOL). Funder tracks successful funding costs, including fees, across restarts and stops when the budget runs out or the next transaction would exceed it. The budget is in lamports (1 SOL = 1,000,000,000 lamports).
 
 Edit the private `funder.secrets.toml` with your provider endpoints. Add `grpc_x_token` only if your Yellowstone provider requires it. The file can contain these settings.
 

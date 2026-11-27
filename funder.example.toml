@@ -1,4 +1,6 @@
 keypair_path = "~/.config/solana/id.json"
+# Important spend limit: review this value before running Funder.
+funding_budget_lamports = 1_000_000_000
 state_dir = "~/.local/state/lastbuy-funder"
 log = "info"
 log_format = "text"
