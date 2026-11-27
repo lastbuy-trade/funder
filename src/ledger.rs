@@ -128,7 +128,20 @@ pub struct PendingAttempt {
     pub signature: String,
     pub operation: Operation,
     pub curve: String,
-    pub status: String,
+    pub status: PendingAttemptStatus,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingAttemptStatus {
+    Pending,
+    ExpiredUnresolved,
+}
+impl std::fmt::Display for PendingAttemptStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pending => "pending",
+            Self::ExpiredUnresolved => "expired_unresolved",
+        })
+    }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -365,11 +378,10 @@ pub fn read_summary(dir: &Path) -> Result<Summary, LedgerError> {
             operation: a.operation,
             curve: a.curve.clone(),
             status: if r.expired_unresolved.contains_key(&a.signature) {
-                "expired_unresolved"
+                PendingAttemptStatus::ExpiredUnresolved
             } else {
-                "pending"
-            }
-            .into(),
+                PendingAttemptStatus::Pending
+            },
         })
         .collect();
     Ok(Summary {
