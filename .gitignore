@@ -1,0 +1,10 @@
+target/
+.env
+funder.secrets.toml
+funder.toml
+funder.advanced.toml
+docs/superpowers/plans
+.omx-state-locks.identity.json
+.omx-state-locks/
+.omx/
+

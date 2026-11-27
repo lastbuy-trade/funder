@@ -1,0 +1,8 @@
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!src/
+!src/**
+!funder.example.toml
+!funder.secrets.example.toml
