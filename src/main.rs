@@ -1,11 +1,18 @@
+use borsh::BorshDeserialize;
 use clap::Parser;
 use funder::{
     config::{Cli, Command, Config, LocalOptions, Options},
     ledger,
 };
+use solana_signer::Signer;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{fs::OpenOptions, io::Write, path::Path, process::ExitCode, time::Duration};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
+const LAMPORTS_PER_SOL: u128 = 1_000_000_000;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -50,7 +57,16 @@ fn init_logger(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut logger = env_logger::Builder::new();
     logger.parse_filters(&config.log);
     if config.log_format == funder::config::LogFormat::Json {
-        logger.format(|buf, record| { use std::io::Write; writeln!(buf, "{}", serde_json::json!({"level":record.level().to_string(),"message":record.args().to_string()})) });
+        logger.format(|buf, record| {
+            writeln!(
+                buf,
+                "{}",
+                serde_json::json!({
+                    "level": record.level().to_string(),
+                    "message": record.args().to_string()
+                })
+            )
+        });
     }
     logger.try_init()?;
     Ok(())
@@ -122,7 +138,6 @@ async fn check(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     if account.owner != lastbuy_sdk::PROGRAM_ID {
         return Err(CheckError::Global.into());
     }
-    use borsh::BorshDeserialize;
     let (discriminator, config_data) = account
         .data
         .split_at_checked(lastbuy_sdk::ANCHOR_DISCRIMINATOR_SIZE)
@@ -149,7 +164,6 @@ async fn check(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|_| CheckError::Grpc)?
         .map_err(|_| CheckError::Grpc)?;
-    use solana_signer::Signer;
     println!("RPC genesis: {genesis}; payer: {}", payer.pubkey());
     println!("RPC program, GlobalConfig owner, and gRPC connection checked; no state was changed.");
     Ok(())
@@ -176,8 +190,7 @@ fn create_if_missing(path: &Path, contents: &[u8], private: bool) -> std::io::Re
     options.write(true).create_new(true);
     #[cfg(unix)]
     if private {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(PRIVATE_FILE_MODE);
     }
     match options.open(path) {
         Ok(mut file) => file.write_all(contents),
@@ -203,7 +216,7 @@ fn format_sol(lamports: i128) -> String {
     format!(
         "{}{}.{:09}",
         if lamports < 0 { "-" } else { "" },
-        amount / 1_000_000_000,
-        amount % 1_000_000_000
+        amount / LAMPORTS_PER_SOL,
+        amount % LAMPORTS_PER_SOL
     )
 }

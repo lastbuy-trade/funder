@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
     process::Command,
@@ -95,7 +97,6 @@ fn init_is_idempotent_and_creates_private_secrets() {
     assert!(!original.is_empty());
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             fs::metadata(secrets).unwrap().permissions().mode() & 0o777,
             0o600
