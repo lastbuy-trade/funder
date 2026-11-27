@@ -2,7 +2,8 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -32,8 +33,8 @@ pub struct MonitorConfig {
 }
 
 pub enum MonitorEvent {
-    Account(SubscribeUpdateAccount),
-    Slot(u64),
+    Account { generation: u64, update: SubscribeUpdateAccount },
+    Slot { generation: u64, live: bool, slot: u64 },
 }
 
 fn memcmp(offset: u64, bytes: Vec<u8>) -> SubscribeRequestFilterAccountsFilter {
@@ -87,15 +88,21 @@ pub fn subscription_request(global_config: &str, from_slot: Option<u64>) -> Subs
 pub async fn run(
     config: MonitorConfig,
     sender: mpsc::Sender<MonitorEvent>,
-    connection: watch::Sender<bool>,
+    connection: watch::Sender<(u64, bool, bool)>,
     reconcile_needed: Arc<AtomicBool>,
+    replay_cursor: Arc<Mutex<Option<u64>>>,
+    force_live_generation: Arc<AtomicU64>,
 ) {
     let mut last_slot: Option<u64> = None;
+    let mut generation = 0u64;
     let mut delay = Duration::from_secs(1);
     let mut replay = true;
     loop {
         if sender.is_closed() {
             return;
+        }
+        if let Ok(cursor) = replay_cursor.lock() {
+            last_slot = *cursor;
         }
         let from_slot = if replay {
             last_slot.map(|slot| slot.saturating_sub(config.replay_overlap))
@@ -106,14 +113,18 @@ pub async fn run(
             &config,
             &sender,
             &connection,
+            &mut generation,
             &reconcile_needed,
             from_slot,
             &mut last_slot,
+            &replay_cursor,
+            &force_live_generation,
         )
         .await;
-        if *connection.borrow() {
+        let state = *connection.borrow();
+        if state.0 == generation && state.1 {
             reconcile_needed.store(true, Ordering::Release);
-            set_connection(&connection, false);
+            set_connection(&connection, generation, false, state.2);
         }
         // Retry live after a rejected or unavailable replay; a full scan provides recovery.
         replay = from_slot.is_none();
@@ -129,8 +140,8 @@ pub async fn run(
     }
 }
 
-fn set_connection(connection: &watch::Sender<bool>, connected: bool) {
-    connection.send_replace(connected);
+fn set_connection(connection: &watch::Sender<(u64, bool, bool)>, generation: u64, connected: bool, live: bool) {
+    connection.send_replace((generation, connected, live));
 }
 
 struct SlotProgress {
@@ -169,10 +180,13 @@ fn grpc_status_code(error: &GeyserGrpcClientError) -> Option<tonic::Code> {
 async fn consume(
     config: &MonitorConfig,
     sender: &mpsc::Sender<MonitorEvent>,
-    connection: &watch::Sender<bool>,
+    connection: &watch::Sender<(u64, bool, bool)>,
+    generation: &mut u64,
     reconcile_needed: &AtomicBool,
     from_slot: Option<u64>,
     last_slot: &mut Option<u64>,
+    replay_cursor: &Arc<Mutex<Option<u64>>>,
+    force_live_generation: &Arc<AtomicU64>,
 ) -> bool {
     let replay_requested = from_slot.is_some();
     let builder = match GeyserGrpcClient::build_from_shared(config.endpoint.clone())
@@ -214,18 +228,28 @@ async fn consume(
         }
     };
     reconcile_needed.store(true, Ordering::Release);
-    set_connection(connection, true);
+    *generation = generation.saturating_add(1);
+    let connection_generation = *generation;
+    set_connection(connection, connection_generation, true, !replay_requested);
     log::info!("Yellowstone gRPC subscription established; replay_requested={replay_requested}; from_slot={from_slot:?}");
     let mut progressed = false;
     let mut progress = SlotProgress::new(config.idle_timeout, Instant::now());
     loop {
+        if replay_requested && force_live_generation.load(Ordering::Acquire) == connection_generation {
+            let _ = force_live_generation.compare_exchange(connection_generation, 0, Ordering::AcqRel, Ordering::Acquire);
+            log::info!("monitor reopening replay subscription as live after stale-context recovery request");
+            return true;
+        }
         if Instant::now() >= progress.deadline {
             log::warn!(
                 "monitor confirmed slot progress stalled; replay_requested={replay_requested}"
             );
             return progressed;
         }
-        let update = match tokio::time::timeout_at(progress.deadline, stream.next()).await {
+        let update = match tokio::select! {
+            _ = async { if replay_requested { tokio::time::sleep(Duration::from_secs(1)).await } else { std::future::pending().await } } => continue,
+            result = tokio::time::timeout_at(progress.deadline, stream.next()) => result,
+        } {
             Ok(Some(Ok(update))) => update,
             Ok(Some(Err(status))) => {
                 log::warn!(
@@ -265,21 +289,25 @@ async fn consume(
                 }
                 continue;
             }
-            Some(UpdateOneof::Account(account)) => Some(MonitorEvent::Account(account)),
+            Some(UpdateOneof::Account(account)) => Some(MonitorEvent::Account { generation: connection_generation, update: account }),
             Some(UpdateOneof::Slot(slot)) => {
                 progressed |= progress.observe(slot.slot, Instant::now());
-                Some(MonitorEvent::Slot(slot.slot))
+                Some(MonitorEvent::Slot { generation: connection_generation, live: !replay_requested, slot: slot.slot })
             }
             _ => None,
         };
         if let Some(event) = event {
             let slot = match &event {
-                MonitorEvent::Account(a) => a.slot,
-                MonitorEvent::Slot(slot) => *slot,
+                MonitorEvent::Account { update, .. } => update.slot,
+                MonitorEvent::Slot { slot, .. } => *slot,
             };
             match sender.try_send(event) {
                 Ok(()) => {
-                    *last_slot = Some(last_slot.unwrap_or(0).max(slot));
+                    if let Ok(mut cursor) = replay_cursor.lock() {
+                        let next = (*cursor).unwrap_or(0).max(slot);
+                        *cursor = Some(next);
+                        *last_slot = Some(next);
+                    }
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     if !reconcile_needed.swap(true, Ordering::AcqRel) {
@@ -298,16 +326,15 @@ mod tests {
     #[tokio::test]
     async fn reconnect_state_is_delivered_when_event_queue_is_full() {
         let (events, mut event_rx) = mpsc::channel(1);
-        events.try_send(MonitorEvent::Slot(1)).unwrap();
-        let (connection, mut state) = watch::channel(false);
-        set_connection(&connection, true);
+        events.try_send(MonitorEvent::Slot { generation: 1, live: true, slot: 1 }).unwrap();
+        let (connection, mut state) = watch::channel((0, false, false));
+        set_connection(&connection, 1, true, true);
         state.changed().await.unwrap();
-        assert!(*state.borrow_and_update());
-        set_connection(&connection, false);
-        set_connection(&connection, true);
+        assert_eq!(*state.borrow_and_update(), (1, true, true));
+        set_connection(&connection, 2, true, true);
         state.changed().await.unwrap();
-        assert!(*state.borrow_and_update());
-        assert!(matches!(event_rx.try_recv(), Ok(MonitorEvent::Slot(1))));
+        assert_eq!(*state.borrow_and_update(), (2, true, true));
+        assert!(matches!(event_rx.try_recv(), Ok(MonitorEvent::Slot { slot: 1, .. })));
     }
     #[test]
     fn status_diagnostics_extract_only_code() {
