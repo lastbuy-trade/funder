@@ -1,0 +1,12 @@
+# Optional runtime tuning. Copy beside funder.toml as funder.advanced.toml.
+# run, check, and claim-rewards read this file; local ledger commands do not.
+# Uncomment only settings you want to override.
+# monitor_queue_capacity = 1024
+# grpc_idle_timeout_seconds = 30
+# retry_initial_backoff_seconds = 2
+# retry_max_backoff_seconds = 60
+# replay_overlap = 32
+# compute_unit_limit = 1400000
+# loaded_accounts_data_size_limit = 67108864
+# confirmation_timeout_seconds = 150
+# attempt_backoff_seconds = 10
