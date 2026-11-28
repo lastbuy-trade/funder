@@ -626,17 +626,11 @@ pub async fn run(config: Config) -> Result<(), RuntimeError> {
         log::info!("recovering {unresolved} unresolved ledger attempt(s) before funding");
     }
     let mut retransmitted = HashMap::<String, usize>::new();
-    let recovered_funds =
+    let recovered_slot =
         recover_all(&config, &rpc, &mut ledger, &payer, &mut retransmitted).await?;
-    let cannot_fund = check_budget_after_funding(
-        &config,
-        &rpc,
-        &ledger,
-        recovered_funds.as_deref(),
-        payer.pubkey(),
-        true,
-    )
-    .await;
+    let cannot_fund =
+        funding_budget_insufficient_at(&config, &rpc, &ledger, recovered_slot, payer.pubkey())
+            .await;
     if cannot_fund {
         log_budget_stop(&ledger, &config);
         return Ok(());
@@ -733,11 +727,26 @@ impl RuntimeContext<'_> {
                             Err(_) => { state.identity_verified = false; log::warn!("RPC genesis verification unavailable; deferring recovery and funding"); continue; }
                         }
                     }
-                    let recovered_funds = match recover_all(&config, &rpc, &mut state.ledger, &payer, &mut state.retransmitted).await {
-                        Ok(signatures) => signatures,
+                    let recovered_slot = match recover_all(
+                        &config,
+                        &rpc,
+                        &mut state.ledger,
+                        &payer,
+                        &mut state.retransmitted,
+                    ).await {
+                        Ok(slot) => slot,
                         Err(error) => break Err(error),
                     };
-                    let cannot_fund = check_budget_after_funding(config, &rpc, &state.ledger, recovered_funds.as_deref(), payer.pubkey(), false).await;
+                    let cannot_fund = match recovered_slot {
+                        Some(slot) => funding_budget_insufficient_at(
+                            config,
+                            &rpc,
+                            &state.ledger,
+                            Some(slot),
+                            payer.pubkey(),
+                        ).await,
+                        None => state.ledger.replay.successful_funding_spent_lamports() >= config.funding_budget_lamports,
+                    };
                     let unresolved_funds_after = state.ledger.replay.unresolved_attempts()
                         .filter(|attempt| attempt.operation == Operation::Fund).count();
                     if unresolved_funds_before > 0 && unresolved_funds_after == 0 {
@@ -903,62 +912,39 @@ async fn fund_candidate(
         }
         log::warn!("curve={key} funding deferred");
     }
-    let newly_funded_signature = if ledger.replay.successful_funding_spent_lamports() > spent {
+    let finalized_slot = if ledger.replay.successful_funding_spent_lamports() > spent {
         ledger
             .replay
             .funded
             .get(&key_string)
-            .map(|record| record.signature.as_str())
+            .map(|record| record.slot)
     } else {
         None
     };
-    if check_budget_after_funding(
-        config,
-        rpc,
-        ledger,
-        newly_funded_signature,
-        payer.pubkey(),
-        false,
-    )
-    .await
-    {
-        return Err(RuntimeError::BudgetExhausted);
+    if let Some(slot) = finalized_slot {
+        if funding_budget_insufficient_at(config, rpc, ledger, Some(slot), payer.pubkey()).await {
+            return Err(RuntimeError::BudgetExhausted);
+        }
     }
     attempted_recent.insert(key_string, Instant::now());
     Ok(())
 }
 
-/// After new successful spend, estimate whether an equivalent funding transaction still fits.
+/// `finalized_slot` fences post-finalization quotes; `None` requests the startup quote.
 /// An unavailable quote is inconclusive and leaves the ordinary preflight guard in control.
-async fn check_budget_after_funding(
+async fn funding_budget_insufficient_at(
     config: &Config,
     rpc: &RpcClient,
     ledger: &Ledger,
-    signature: Option<&str>,
+    finalized_slot: Option<u64>,
     payer: Pubkey,
-    quote_without_signature: bool,
 ) -> bool {
     let spent = ledger.replay.successful_funding_spent_lamports();
     if spent >= config.funding_budget_lamports {
         return true;
     }
-    if signature.is_none() && !quote_without_signature {
-        return funding_budget_insufficient(config.funding_budget_lamports, spent, None);
-    }
-    let min_slot = signature.and_then(|signature| {
-        ledger
-            .replay
-            .attempts
-            .get(signature)
-            .and_then(|attempt| ledger.replay.funded.get(&attempt.curve))
-            .filter(|funded| funded.signature == signature)
-            .map(|funded| funded.slot)
-    });
-    if signature.is_some() && min_slot.is_none() {
-        return funding_budget_insufficient(config.funding_budget_lamports, spent, None);
-    }
     let next_cost = tokio::time::timeout(config.confirmation_timeout(), async {
-        let global = fetch_global_config(rpc, min_slot).await?;
+        let global = fetch_global_config(rpc, finalized_slot).await?;
         estimate_funding_cost(config, rpc, payer, &global).await
     })
     .await
@@ -1067,18 +1053,17 @@ async fn recover_all(
     ledger: &mut Ledger,
     payer: &Keypair,
     retransmitted: &mut HashMap<String, usize>,
-) -> Result<Option<String>, RuntimeError> {
+) -> Result<Option<u64>, RuntimeError> {
     let signatures: Vec<String> = ledger
         .replay
         .unresolved_attempts()
         .map(|attempt| attempt.signature.clone())
         .collect();
-    let recovery_candidates = signatures.clone();
-    for signature in signatures {
+    for signature in &signatures {
         let can_retry = match submission::recover_attempt(
             rpc,
             ledger,
-            &signature,
+            signature,
             config.confirmation_timeout(),
             false,
         )
@@ -1088,7 +1073,7 @@ async fn recover_all(
                 return Err(RuntimeError::Ledger(error));
             }
             Err(_) => {
-                if let Some(attempt) = ledger.replay.attempts.get(&signature) {
+                if let Some(attempt) = ledger.replay.attempts.get(signature) {
                     log::warn!(
                         "{} recovery unavailable; curve={} mint={} signature={}",
                         attempt.operation,
@@ -1102,7 +1087,7 @@ async fn recover_all(
             Ok(RecoveryResult::Pending) => true,
             Ok(RecoveryResult::Settled) => false,
             Ok(RecoveryResult::NeverSubmitted) => {
-                if let Some(attempt) = ledger.replay.attempts.get(&signature) {
+                if let Some(attempt) = ledger.replay.attempts.get(signature) {
                     log::info!(
                         "{} was never submitted; curve={} mint={} signature={}",
                         attempt.operation,
@@ -1114,7 +1099,7 @@ async fn recover_all(
                 false
             }
             Ok(RecoveryResult::ExpiredUnresolved) => {
-                if let Some(attempt) = ledger.replay.attempts.get(&signature) {
+                if let Some(attempt) = ledger.replay.attempts.get(signature) {
                     log::info!(
                         "{} expired unresolved; curve={} mint={} signature={}",
                         attempt.operation,
@@ -1133,15 +1118,15 @@ async fn recover_all(
         if ledger
             .replay
             .unresolved_attempts()
-            .any(|attempt| attempt.signature == signature)
-            && !ledger.replay.expired_unresolved.contains_key(&signature)
-            && retransmitted.get(&signature).copied().unwrap_or(0)
+            .any(|attempt| attempt.signature == *signature)
+            && !ledger.replay.expired_unresolved.contains_key(signature)
+            && retransmitted.get(signature).copied().unwrap_or(0)
                 < config.max_transaction_attempts.saturating_sub(1)
         {
             let attempt = ledger
                 .replay
                 .attempts
-                .get(&signature)
+                .get(signature)
                 .ok_or(RuntimeError::InvalidData)?;
             if attempt.operation == Operation::Fund
                 && !funding_retransmission_allowed(config, ledger)
@@ -1168,7 +1153,7 @@ async fn recover_all(
                 match submission::recover_attempt(
                     rpc,
                     ledger,
-                    &signature,
+                    signature,
                     config.confirmation_timeout(),
                     true,
                 )
@@ -1186,29 +1171,17 @@ async fn recover_all(
             }
         }
     }
-    Ok(recovery_candidates
-        .into_iter()
-        .filter(|signature| {
-            ledger
-                .replay
-                .attempts
-                .get(signature)
-                .is_some_and(|attempt| {
-                    attempt.operation == Operation::Fund
-                        && ledger
-                            .replay
-                            .funded
-                            .get(&attempt.curve)
-                            .is_some_and(|funded| funded.signature == *signature)
-                })
+    Ok(signatures
+        .iter()
+        .filter_map(|signature| {
+            let attempt = ledger.replay.attempts.get(signature)?;
+            if attempt.operation != Operation::Fund {
+                return None;
+            }
+            let funded = ledger.replay.funded.get(&attempt.curve)?;
+            (funded.signature == *signature).then_some(funded.slot)
         })
-        .max_by_key(|signature| {
-            ledger
-                .replay
-                .settlements
-                .get(signature)
-                .map_or(0, |settlement| settlement.slot)
-        }))
+        .max())
 }
 
 fn funding_retransmission_allowed(config: &Config, ledger: &Ledger) -> bool {
