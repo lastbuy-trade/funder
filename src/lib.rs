@@ -1,6 +1,7 @@
 pub mod accounting;
 pub mod chain;
 pub mod config;
+pub mod funding_budget;
 pub mod ledger;
 pub mod monitor;
 pub mod reconcile;

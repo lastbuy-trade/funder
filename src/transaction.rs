@@ -1,4 +1,4 @@
-use crate::ledger::Operation;
+use crate::{config::Config, ledger::Operation};
 use lastbuy_sdk::{
     accounts::GlobalConfig,
     bonding_curve::{CurveState, CurveStatus, derive_curve},
@@ -91,6 +91,15 @@ pub struct ResourcePolicy {
     pub loaded_accounts_data_size_limit: u32,
     pub priority_fee_lamports: u64,
     pub max_priority_fee_lamports: u64,
+}
+
+pub(crate) fn funding_resource_policy(config: &Config) -> ResourcePolicy {
+    ResourcePolicy {
+        compute_unit_limit: config.compute_unit_limit,
+        loaded_accounts_data_size_limit: config.loaded_accounts_data_size_limit,
+        priority_fee_lamports: config.priority_fee_lamports,
+        max_priority_fee_lamports: config.max_priority_fee_lamports,
+    }
 }
 
 pub fn funding_instruction(

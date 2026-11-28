@@ -2,12 +2,13 @@
 use crate::{
     chain::{CurveError, claimable_by, decode_curve, fundable},
     config::Config,
+    funding_budget::{self, FundingBudget},
     ledger::{Attempt, FundedRecord, Ledger, LedgerError, Operation},
     monitor::{self, ConnectionState, MonitorEvent},
     reconcile::{self, FailureClass, ScanError, Snapshot},
     submission::{self, RecoveryResult, SubmissionError},
     transaction::{
-        ResourcePolicy, claim_instruction, compile_v1_message, funding_instruction, sign_v1,
+        ResourcePolicy, claim_instruction, funding_instruction, funding_resource_policy, sign_v1,
     },
 };
 use borsh::BorshDeserialize;
@@ -616,7 +617,7 @@ pub async fn run(config: Config) -> Result<(), RuntimeError> {
     log::info!("funder run starting; opening payer, RPC, and ledger");
     let payer = open_keypair(&config)?;
     let (rpc, ledger_genesis, mut ledger) = open_ledger(&config, &payer).await?;
-    if ledger.replay.successful_funding_spent_lamports() >= config.funding_budget_lamports {
+    if funding_budget_for(&config, &ledger).exhausted() {
         log_budget_stop(&ledger, &config);
         return Ok(());
     }
@@ -745,7 +746,7 @@ impl RuntimeContext<'_> {
                             Some(slot),
                             payer.pubkey(),
                         ).await,
-                        None => state.ledger.replay.successful_funding_spent_lamports() >= config.funding_budget_lamports,
+                        None => funding_budget_for(config, &state.ledger).exhausted(),
                     };
                     let unresolved_funds_after = state.ledger.replay.unresolved_attempts()
                         .filter(|attempt| attempt.operation == Operation::Fund).count();
@@ -885,8 +886,8 @@ async fn fund_candidate(
     min_context_slot: u64,
     attempted_recent: &mut HashMap<String, Instant>,
 ) -> Result<(), RuntimeError> {
-    let budget = config.funding_budget_lamports;
-    let spent = ledger.replay.successful_funding_spent_lamports();
+    let budget = funding_budget_for(config, ledger);
+    let spent_before = budget.spent_lamports;
     let key_string = key.to_string();
     if !fundable(&state)
         || attempted_recent
@@ -895,7 +896,7 @@ async fn fund_candidate(
     {
         return Ok(());
     }
-    if spent >= budget {
+    if budget.exhausted() {
         return Err(RuntimeError::BudgetExhausted);
     }
     if ledger.replay.unresolved_attempts().any(|attempt| {
@@ -912,7 +913,7 @@ async fn fund_candidate(
         }
         log::warn!("curve={key} funding deferred");
     }
-    let finalized_slot = if ledger.replay.successful_funding_spent_lamports() > spent {
+    let finalized_slot = if ledger.replay.successful_funding_spent_lamports() > spent_before {
         ledger
             .replay
             .funded
@@ -939,8 +940,8 @@ async fn funding_budget_insufficient_at(
     finalized_slot: Option<u64>,
     payer: Pubkey,
 ) -> bool {
-    let spent = ledger.replay.successful_funding_spent_lamports();
-    if spent >= config.funding_budget_lamports {
+    let budget = funding_budget_for(config, ledger);
+    if budget.exhausted() {
         return true;
     }
     let next_cost = tokio::time::timeout(config.confirmation_timeout(), async {
@@ -950,7 +951,14 @@ async fn funding_budget_insufficient_at(
     .await
     .ok()
     .and_then(Result::ok);
-    funding_budget_insufficient(config.funding_budget_lamports, spent, next_cost)
+    budget.cannot_afford(next_cost)
+}
+
+fn funding_budget_for(config: &Config, ledger: &Ledger) -> FundingBudget {
+    FundingBudget {
+        limit_lamports: config.funding_budget_lamports,
+        spent_lamports: ledger.replay.successful_funding_spent_lamports(),
+    }
 }
 
 /// Return the configured migration coverage plus the RPC fee for a representative fund v1 message.
@@ -960,38 +968,9 @@ pub async fn estimate_funding_cost(
     payer: Pubkey,
     global: &lastbuy_sdk::bonding_curve::GlobalConfig,
 ) -> Result<u128, RuntimeError> {
-    if global.admin.is_fund_migration_disabled
-        || global.raydium.raydium_cpmm_migration_coverage_sol == 0
-    {
-        return Err(RuntimeError::QuoteUnavailable);
-    }
-    let (blockhash, _) = rpc
-        .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
+    funding_budget::quote(config, rpc, payer, global)
         .await
-        .map_err(|_| RuntimeError::QuoteUnavailable)?;
-    let mint = Pubkey::new_unique();
-    let instruction = lastbuy_sdk::instructions::FundMigrationInstruction::new(
-        lastbuy_sdk::instructions::FundMigrationInstructionCtx { user: payer, mint },
-    );
-    let policy = ResourcePolicy {
-        compute_unit_limit: config.compute_unit_limit,
-        loaded_accounts_data_size_limit: config.loaded_accounts_data_size_limit,
-        priority_fee_lamports: config.priority_fee_lamports,
-        max_priority_fee_lamports: config.max_priority_fee_lamports,
-    };
-    let message = compile_v1_message(payer, &[instruction], blockhash, policy)
-        .map_err(|_| RuntimeError::QuoteUnavailable)?;
-    let fee = rpc
-        .get_fee_for_message(&message)
-        .await
-        .map_err(|_| RuntimeError::QuoteUnavailable)?;
-    if !funding_fee_is_valid(config, fee) {
-        return Err(RuntimeError::QuoteUnavailable);
-    }
-    Ok(funding_cost(
-        global.raydium.raydium_cpmm_migration_coverage_sol,
-        fee,
-    ))
+        .ok_or(RuntimeError::QuoteUnavailable)
 }
 
 async fn fetch_global_config(
@@ -1019,20 +998,7 @@ async fn fetch_global_config(
         .ok_or(RuntimeError::QuoteUnavailable)?;
     let global = decode_global_config(&account.owner, &account.data)
         .map_err(|_| RuntimeError::QuoteUnavailable)?;
-    if global.admin.is_fund_migration_disabled
-        || global.raydium.raydium_cpmm_migration_coverage_sol == 0
-    {
-        return Err(RuntimeError::QuoteUnavailable);
-    }
     Ok(global)
-}
-
-fn funding_cost(coverage_lamports: u64, fee_lamports: u64) -> u128 {
-    u128::from(coverage_lamports) + u128::from(fee_lamports)
-}
-
-fn funding_fee_is_valid(config: &Config, fee_lamports: u64) -> bool {
-    fee_lamports >= config.priority_fee_lamports && fee_lamports <= config.max_total_fee_lamports
 }
 
 /// Whether the next transaction cannot fit within the remaining funding budget.
@@ -1041,10 +1007,11 @@ pub fn funding_budget_insufficient(
     spent_lamports: u64,
     next_cost_lamports: Option<u128>,
 ) -> bool {
-    if spent_lamports >= limit_lamports {
-        return true;
+    FundingBudget {
+        limit_lamports,
+        spent_lamports,
     }
-    next_cost_lamports.is_some_and(|cost| cost > u128::from(limit_lamports - spent_lamports))
+    .cannot_afford(next_cost_lamports)
 }
 
 async fn recover_all(
@@ -1136,10 +1103,8 @@ async fn recover_all(
                 );
                 continue;
             }
-            let budget_remaining = config
-                .funding_budget_lamports
-                .saturating_sub(ledger.replay.successful_funding_spent_lamports());
-            match preflight_retransmission(config, rpc, payer, attempt, budget_remaining).await {
+            let budget = funding_budget_for(config, ledger);
+            match preflight_retransmission(config, rpc, payer, attempt, budget).await {
                 Err(RuntimeError::Ledger(error)) => return Err(RuntimeError::Ledger(error)),
                 Err(_) => {
                     log::warn!("attempt policy recheck unavailable; signature={signature}");
@@ -1190,11 +1155,7 @@ fn funding_retransmission_allowed(config: &Config, ledger: &Ledger) -> bool {
         .unresolved_attempts()
         .filter(|pending| pending.operation == Operation::Fund)
         .count();
-    if unresolved_funds > 1 || config.funding_budget_lamports == 0 {
-        return false;
-    }
-    let spent = ledger.replay.successful_funding_spent_lamports();
-    if spent >= config.funding_budget_lamports {
+    if unresolved_funds > 1 || funding_budget_for(config, ledger).exhausted() {
         return false;
     }
     true
@@ -1205,7 +1166,7 @@ async fn preflight_retransmission(
     rpc: &RpcClient,
     payer: &Keypair,
     attempt: &Attempt,
-    funding_budget_remaining: u64,
+    budget: FundingBudget,
 ) -> Result<bool, RuntimeError> {
     let tx: VersionedTransaction =
         wincode::deserialize_exact(&attempt.signed_bytes).map_err(|_| RuntimeError::InvalidData)?;
@@ -1235,20 +1196,21 @@ async fn preflight_retransmission(
             if payer.pubkey().to_string() != attempt.payer
                 || state.mint != mint
                 || !fundable(&state)
-                || global.admin.is_fund_migration_disabled
-                || global.raydium.raydium_cpmm_migration_coverage_sol == 0
             {
                 return Ok(false);
             }
+            let Some(coverage_lamports) = funding_budget::funding_coverage(&global) else {
+                return Ok(false);
+            };
             preflight_funding(
                 config,
                 rpc,
                 &tx,
                 payer.pubkey(),
                 curve,
-                global.raydium.raydium_cpmm_migration_coverage_sol,
+                coverage_lamports,
                 accounts.context.slot,
-                funding_budget_remaining,
+                budget,
             )
             .await?;
         }
@@ -1275,9 +1237,8 @@ async fn fund_one(
     observed: CurveState,
     slot: u64,
 ) -> Result<(), RuntimeError> {
-    let budget = config.funding_budget_lamports;
-    let spent = ledger.replay.successful_funding_spent_lamports();
-    if spent >= budget {
+    let budget = funding_budget_for(config, ledger);
+    if budget.exhausted() {
         return Err(RuntimeError::BudgetExhausted);
     }
     let curve_id = curve.to_string();
@@ -1328,32 +1289,25 @@ async fn fund_one(
         return Ok(());
     }
     let global = decode_global_config(&global_account.owner, &global_account.data)?;
-    if global.admin.is_fund_migration_disabled
-        || global.raydium.raydium_cpmm_migration_coverage_sol == 0
-    {
+    let Some(coverage_lamports) = funding_budget::funding_coverage(&global) else {
         return Ok(());
-    }
+    };
     let ix = funding_instruction(payer.pubkey(), &state, curve)
         .map_err(|_| RuntimeError::InvalidData)?;
     let (blockhash, last_valid_block_height) = rpc
         .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
         .await?;
-    let policy = ResourcePolicy {
-        compute_unit_limit: config.compute_unit_limit,
-        loaded_accounts_data_size_limit: config.loaded_accounts_data_size_limit,
-        priority_fee_lamports: config.priority_fee_lamports,
-        max_priority_fee_lamports: config.max_priority_fee_lamports,
-    };
-    let tx = sign_v1(&[ix], payer, blockhash, policy).map_err(|_| RuntimeError::InvalidData)?;
+    let tx = sign_v1(&[ix], payer, blockhash, funding_resource_policy(config))
+        .map_err(|_| RuntimeError::InvalidData)?;
     preflight_funding(
         config,
         rpc,
         &tx,
         payer.pubkey(),
         curve,
-        global.raydium.raydium_cpmm_migration_coverage_sol,
+        coverage_lamports,
         curve_response.context.slot,
-        budget - spent,
+        budget,
     )
     .await?;
     let signature = tx
@@ -1418,7 +1372,7 @@ async fn preflight_funding(
     curve: Pubkey,
     coverage_lamports: u64,
     min_slot: u64,
-    budget_remaining: u64,
+    budget: FundingBudget,
 ) -> Result<(), RuntimeError> {
     let VersionedMessage::V1(message) = &tx.message else {
         return Err(RuntimeError::InvalidData);
@@ -1429,14 +1383,11 @@ async fn preflight_funding(
     )
     .await
     .map_err(|_| RuntimeError::Timeout)??;
-    if !funding_fee_is_valid(config, fee) {
+    if !funding_budget::fee_is_valid(config, fee) {
         return Err(RuntimeError::InvalidData);
     }
-    if funding_budget_insufficient(
-        budget_remaining,
-        0,
-        Some(funding_cost(coverage_lamports, fee)),
-    ) {
+    let cost = funding_budget::funding_cost(coverage_lamports, fee);
+    if budget.cannot_afford(Some(cost)) {
         return Err(RuntimeError::BudgetExhausted);
     }
     let result = tokio::time::timeout(
@@ -1493,10 +1444,7 @@ async fn preflight_funding(
     let curve_before = *pre.get(curve_index).ok_or(RuntimeError::InvalidData)?;
     let curve_after = *post.get(curve_index).ok_or(RuntimeError::InvalidData)?;
     let spending = payer_before.saturating_sub(payer_after);
-    if payer_after > payer_before
-        || curve_after <= curve_before
-        || spending > coverage_lamports.saturating_add(fee)
-    {
+    if payer_after > payer_before || curve_after <= curve_before || u128::from(spending) > cost {
         return Err(RuntimeError::InvalidData);
     }
     Ok(())
