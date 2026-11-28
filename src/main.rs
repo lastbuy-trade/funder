@@ -217,19 +217,28 @@ async fn check_funding_budget(
         Ok(Err(error)) => (None, Some(format!("RPC quote diagnostic: {error}"))),
         Err(_) => (None, Some("RPC quote timed out".to_owned())),
     };
-    let insufficient = funder::runtime::funding_budget_insufficient(
-        config.funding_budget_lamports,
-        spent,
-        next_cost,
-    );
-    let remaining = config.funding_budget_lamports.saturating_sub(spent);
+    let budget = funder::funding_budget::FundingBudget {
+        limit_lamports: config.funding_budget_lamports,
+        spent_lamports: spent,
+    };
+    let remaining = budget.remaining();
     let next = next_cost.map_or_else(|| "unknown".to_owned(), |cost| format!("{cost} lamports"));
-    let readiness = if insufficient {
-        "insufficient"
-    } else if next_cost.is_some() {
-        "ready"
+    let (readiness, result) = if budget.cannot_afford(next_cost) {
+        (
+            "insufficient",
+            Err(CheckError::Budget(
+                "configured funding budget cannot cover one further funding transaction".into(),
+            )),
+        )
+    } else if next_cost.is_none() {
+        (
+            "unknown",
+            Err(CheckError::Budget(
+                "funding budget readiness is unknown".into(),
+            )),
+        )
     } else {
-        "unknown"
+        ("ready", Ok(()))
     };
     println!(
         "Funding budget: limit {} lamports; finalized spend {} lamports; remaining {} lamports; estimated next funding {}; readiness: {}{}.",
@@ -240,17 +249,7 @@ async fn check_funding_budget(
         readiness,
         quote_issue.map_or_else(String::new, |issue| format!(" ({issue})")),
     );
-    if insufficient {
-        Err(CheckError::Budget(
-            "configured funding budget cannot cover one further funding transaction".into(),
-        ))
-    } else if next_cost.is_none() {
-        Err(CheckError::Budget(
-            "funding budget readiness is unknown".into(),
-        ))
-    } else {
-        Ok(())
-    }
+    result
 }
 
 fn init_config() -> Result<(), Box<dyn std::error::Error>> {
